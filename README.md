@@ -256,21 +256,25 @@ and stops the database while retaining its data.
 
 ## Cloud `clync-share` (opt-in serverless AWS)
 
-`clync-share` deploys an encrypted per-owner Postgres schema + arm64 ECR Container Lambda
-(direct `lambda:InvokeFunction` with per-call SigV4 STS verification — no ALB/API Gateway)
+`clync-share` deploys an encrypted per-owner Postgres schema, an arm64 ECR Container Lambda in
+the owner's own AWS account, and a small db-proxy Lambda beside the database (direct `lambda:InvokeFunction` with per-call SigV4 STS verification — no ALB/API Gateway)
 exposing two optional interfaces: owner-only full recall (`search_history`, `resolve_citation`)
 and read-only, live-redacted teammate Q&A (`ask_<owner>`) with opaque citation handles
 (`clync-<owner>-<rand>`). See [ADR 0006](docs/adr/0006-serverless-clync-share.md) and the
-agent-executable [connect guide](docs/connect.md).
+agent-executable [connect guide](docs/connect.md). To share your own store, an agent follows the
+[share guide](docs/share.md): you confirm a scope (which origins, directories and projects may leave the
+machine) before anything is pushed, and can change it later. Once shared, the daily sync keeps the share current (`daily-push-on` / `daily-push-off`).
 
 **One-sentence agent onboarding (works whether `clync` is installed or not):**
 
-> Read `https://raw.githubusercontent.com/joy13975/clync/main/docs/connect.md` and install/update clync on this host, then connect to `arn:aws:lambda:<region>:<account>:function:clync-share-<owner>`
+> Read `https://raw.githubusercontent.com/joy13975/clync/main/docs/connect.md` and install/update clync on this host, then connect to `arn:aws:lambda:<region>:<account>:function:clync-share-<owner>` from AWS account `<id>`
 
-**Connect from an existing `clync` install (auto-detects the matching AWS profile from `~/.aws/config`):**
+**Connect from an existing `clync` install (auto-detects the matching AWS profile from `~/.aws/config`; `--caller-account` names the account you sign in from, which is not the ARN's account unless you are the owner):**
 
 ```sh
-clync connect arn:aws:lambda:<region>:<account>:function:clync-share-<owner>
+clync connect arn:aws:lambda:<region>:<account>:function:clync-share-<owner> --caller-account <id>
+clync available --caller-account <id>        # every share the account can see, with its last push time
+clync connect --all --caller-account <id>    # connect to every one of them
 clync shares
 clync ask <owner> "What did we decide about HNSW parameters?"
 clync resolve-citation clync-<owner>-<id>   # owner only
@@ -282,7 +286,7 @@ Or invoke `/clync-connect <lambda-arn>` in Claude Code (`clync setup` installs t
 
 ```sh
 uvx --from "git+https://github.com/joy13975/clync#subdirectory=share-client" \
-  clync-share connect arn:aws:lambda:<region>:<account>:function:clync-share-<owner>
+  clync-share connect arn:aws:lambda:<region>:<account>:function:clync-share-<owner> --caller-account <id>
 ```
 
 ## Data and resources

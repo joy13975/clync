@@ -25,6 +25,10 @@ ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 SHARES_FILENAME = "shares.json"
 MCP_SERVER_NAME = "clync-share"
 PUBLIC_REPO_URL = "git+https://github.com/joy13975/clync#subdirectory=share-client"
+# A reader finds shares by listing the db-proxy Lambdas in its own account; `deploy-data` writes these.
+DBPROXY_NAME_PREFIX = "clync-share-dbproxy-"
+SHARE_OWNER_TAG = "Owner"
+SHARE_ARN_TAG = "ClyncShareArn"
 
 
 def data_home() -> Path:
@@ -191,49 +195,68 @@ def resolve_profile_for_account(account_id: str, config_path: Path | None = None
     return profiles[0] if profiles else None
 
 
+class ShareRefused(RuntimeError):
+    """The share turned the caller away: its account or role may not ask it."""
+
+
+def _is_authz_denial(exc: Exception) -> bool:
+    msg = str(exc)
+    return "AccessDeniedException" in msg or "not authorized" in msg or "rejected 'handshake'" in msg
+
+
+def _candidate_profiles(profile: str | None, caller_account: str | None, lambda_account: str) -> list[str | None]:
+    """The AWS profiles to try, in order: the explicit one, else those of `caller_account`, else `AWS_PROFILE`,
+    else those of the Lambda's own account."""
+    if profile:
+        return [profile]
+    if caller_account:
+        candidates = list_profiles_for_account(caller_account)
+        if not candidates:
+            raise RuntimeError(f"no AWS profile in ~/.aws/config for caller account {caller_account}")
+        return list(candidates)
+    if os.environ.get("AWS_PROFILE"):
+        return [os.environ["AWS_PROFILE"]]
+    return list_profiles_for_account(lambda_account) or [None]
+
+
+def _handshake(
+    parsed: dict[str, str], candidates: list[str | None], *, auto_profile: bool
+) -> tuple[dict[str, Any], str | None]:
+    """Handshake with the share through the first candidate profile it accepts; returns the reply and that profile.
+
+    Only an authorization refusal moves on to the next profile; expired SSO or network errors raise at once.
+    A refusal by the last profile raises `ShareRefused`.
+    """
+    for idx, cand in enumerate(candidates):
+        try:
+            return invoke_share_lambda(parsed["arn"], "handshake", {}, profile=cand, region=parsed["region"]), cand
+        except Exception as exc:
+            denied = _is_authz_denial(exc)
+            if denied and idx < len(candidates) - 1:
+                continue
+            hint = f" (using auto-detected AWS profile {cand!r})" if (auto_profile and cand) else ""
+            raise (ShareRefused if denied else RuntimeError)(f"clync-share connect failed{hint}: {exc}") from exc
+    raise AssertionError("no candidate profile")  # `candidates` is never empty
+
+
 def connect_endpoint(
     lambda_arn: str,
     *,
     alias: str | None = None,
     profile: str | None = None,
+    caller_account: str | None = None,
     set_default: bool = False,
 ) -> dict[str, Any]:
     """Verify IAM access via handshake and persist endpoint to shares.json.
 
-    When `profile` is omitted and `AWS_PROFILE` is unset, automatically picks a
-    matching AWS profile for the Lambda ARN's account from `~/.aws/config`.
+    Without `profile`, picks a matching AWS profile from `~/.aws/config` for
+    `caller_account` (the account the caller signs in from, which differs from the
+    Lambda's account for teammates), else for the Lambda ARN's account, unless
+    `AWS_PROFILE` is set.
     """
     parsed = parse_lambda_arn(lambda_arn)
-    candidates: list[str | None]
-    if profile:
-        candidates = [profile]
-    elif os.environ.get("AWS_PROFILE"):
-        candidates = [os.environ["AWS_PROFILE"]]
-    else:
-        matched = list_profiles_for_account(parsed["account"])
-        candidates = list(matched) if matched else [None]
-
-    chosen_profile: str | None = candidates[0]
-    info: dict[str, Any] | None = None
-    last_exc: Exception | None = None
-    for idx, cand in enumerate(candidates):
-        try:
-            info = invoke_share_lambda(parsed["arn"], "handshake", {}, profile=cand, region=parsed["region"])
-            chosen_profile = cand
-            break
-        except Exception as exc:
-            last_exc = exc
-            # Only try another matching profile on authorization refusal; fail loud on expired SSO or network errors.
-            msg = str(exc)
-            is_authz_denial = (
-                "AccessDeniedException" in msg
-                or "not authorized" in msg
-                or "rejected 'handshake'" in msg
-            )
-            if not is_authz_denial or idx == len(candidates) - 1:
-                hint = f" (using auto-detected AWS profile {cand!r})" if (not profile and cand) else ""
-                raise RuntimeError(f"clync-share connect failed{hint}: {exc}") from exc
-    assert info is not None, last_exc
+    candidates = _candidate_profiles(profile, caller_account, parsed["account"])
+    info, chosen_profile = _handshake(parsed, candidates, auto_profile=not profile)
 
     resolved_alias = validate_alias(alias or default_alias_for(parsed["function_name"], info.get("owner")))
     entry = {
@@ -256,6 +279,148 @@ def connect_endpoint(
         cfg["default_owner"] = resolved_alias
     save_shares(cfg)
     return entry
+
+
+def _share_row(lam, fn: dict[str, Any], candidates: list[str | None], *, auto_profile: bool) -> dict[str, Any]:
+    """One db-proxy function as a share row: its owner and share ARN, and what asking the share said."""
+    tags = lam.list_tags(Resource=fn["FunctionArn"])["Tags"]
+    row: dict[str, Any] = {
+        "proxy": fn["FunctionName"],
+        "owner": tags.get(SHARE_OWNER_TAG),
+        "arn": tags.get(SHARE_ARN_TAG),
+        "profile": None,
+        "last_push_at": None,
+        "detail": "",
+    }
+    missing = [k for k in (SHARE_OWNER_TAG, SHARE_ARN_TAG) if not tags.get(k)]
+    if missing:
+        detail = f"no {', '.join(missing)} tag; the data account's administrator must run deploy-data again"
+        return {**row, "status": "unusable", "detail": detail}
+    try:
+        parsed = parse_lambda_arn(row["arn"])
+    except ValueError as exc:
+        return {**row, "status": "unusable", "detail": str(exc)}
+    try:
+        info, chosen = _handshake(parsed, candidates, auto_profile=auto_profile)
+    except ShareRefused as exc:
+        return {**row, "status": "refused", "detail": str(exc)}
+    # a share deployed before it reported push times has no such field
+    return {**row, "status": "available", "profile": chosen, "last_push_at": info.get("last_push_at", "unknown")}
+
+
+def list_available_shares(
+    caller_account: str, *, profile: str | None = None, region: str | None = None
+) -> list[dict[str, Any]]:
+    """Every share whose db-proxy Lambda `caller_account` can see, ordered by proxy name.
+
+    Lists the proxy Lambdas in the caller account (needs only `lambda:ListFunctions` and `lambda:ListTags`)
+    and asks each share for its last push. `status` is "available", "refused" (the share does not allow
+    this caller) or "unusable" (a proxy without the tags that name its share). The region is `region`,
+    else the profile's configured one.
+    """
+    import boto3
+
+    candidates = _candidate_profiles(profile, caller_account, caller_account)
+    session = boto3.Session(profile_name=candidates[0], region_name=region)
+    if not session.region_name:
+        raise RuntimeError(f"no AWS region: pass --region or configure one for profile {candidates[0]!r}")
+    lam = session.client("lambda")
+    proxies = [
+        fn
+        for page in lam.get_paginator("list_functions").paginate()
+        for fn in page["Functions"]
+        if fn["FunctionName"].startswith(DBPROXY_NAME_PREFIX)
+    ]
+    return [
+        _share_row(lam, fn, candidates, auto_profile=not profile)
+        for fn in sorted(proxies, key=lambda f: f["FunctionName"])
+    ]
+
+
+def format_available(rows: list[dict[str, Any]]) -> str:
+    lines = []
+    for r in rows:
+        if r["status"] == "unusable":
+            lines.append(f"- {r['proxy']}: UNUSABLE, {r['detail']}")
+        elif r["status"] == "refused":
+            lines.append(f"- {r['owner']}: {r['arn']}  REFUSED, you may not ask this share ({r['detail']})")
+        else:
+            lines.append(f"- {r['owner']}: {r['arn']}  last push: {r['last_push_at'] or 'never pushed'}")
+    return "\n".join(lines) or "No clync shares found."
+
+
+def connect_all_shares(
+    caller_account: str, *, profile: str | None = None, region: str | None = None
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Connect every available share of `caller_account`; returns (connected entries, rows not connected)."""
+    rows = list_available_shares(caller_account, profile=profile, region=region)
+    if not rows:
+        raise RuntimeError(f"no clync share found in AWS account {caller_account}")
+    connected = [
+        connect_endpoint(r["arn"], profile=r["profile"], caller_account=caller_account)
+        for r in rows
+        if r["status"] == "available"
+    ]
+    return connected, [r for r in rows if r["status"] != "available"]
+
+
+def add_connect_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("lambda_arn", nargs="?", help="Lambda function ARN (arn:aws:lambda:<region>:<account>:function:<name>)")
+    p.add_argument("--all", action="store_true", help="connect every share the --caller-account can see, instead of one ARN")
+    p.add_argument("--as", dest="alias", help="short alias for this endpoint (default: derived from owner/function)")
+    p.add_argument("--profile", help="AWS profile to use when invoking this endpoint")
+    p.add_argument("--caller-account", help="12-digit AWS account whose local profile calls this endpoint "
+                   "(default: the Lambda ARN's own account; required with --all)")
+    p.add_argument("--region", help="with --all: region to list shares in (default: the profile's configured region)")
+    p.add_argument("--default", dest="set_default", action="store_true",
+                   help="set as default owner cloud store (requires owner mode)")
+
+
+def add_available_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--caller-account", required=True, help="12-digit AWS account whose profile lists and asks the shares")
+    p.add_argument("--profile", help="AWS profile to use instead of the one found for the account")
+    p.add_argument("--region", help="region to list shares in (default: the profile's configured region)")
+
+
+def run_available(args: argparse.Namespace) -> str:
+    return format_available(list_available_shares(args.caller_account, profile=args.profile, region=args.region))
+
+
+def run_connect(args: argparse.Namespace) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Connect the one ARN or, with --all, every share of the caller account; returns (connected, skipped rows)."""
+    if args.all == bool(args.lambda_arn):
+        raise SystemExit("pass one Lambda ARN or --all, not both and not neither")
+    if args.all:
+        if not args.caller_account:
+            raise SystemExit("--all needs --caller-account: the account to list shares from")
+        if args.alias or args.set_default:
+            raise SystemExit("--as and --default name one share, so they cannot go with --all")
+        return connect_all_shares(args.caller_account, profile=args.profile, region=args.region)
+    if args.region:
+        raise SystemExit("--region applies to --all only; a Lambda ARN names its own region")
+    entry = connect_endpoint(
+        args.lambda_arn,
+        alias=args.alias,
+        profile=args.profile,
+        caller_account=args.caller_account,
+        set_default=args.set_default,
+    )
+    return [entry], []
+
+
+def format_connect_result(connected: list[dict[str, Any]], skipped: list[dict[str, Any]]) -> str:
+    lines = []
+    for entry in connected:
+        lines += [
+            f"Connected {entry['alias']} ({entry['owner']}) -> {entry['arn']}",
+            f"  modes  : {', '.join(entry['modes'])}",
+            f"  profile: {entry['profile'] or '(default AWS credentials)'}",
+            f"  caller : {entry['caller_arn']}",
+        ]
+    if skipped:
+        lines += ["Not connected:", format_available(skipped)]
+    lines.append(f"  config : {shares_path()}")
+    return "\n".join(lines)
 
 
 def disconnect_endpoint(alias: str) -> bool:
@@ -320,11 +485,14 @@ def register_share_tools(
         owner = ep.get("owner", alias)
         tool_name = f"ask_{alias.replace('-', '_')}"
 
-        def _ask(question: str, limit: int = 8) -> str:
+        def _ask(question: str, context: str = "", limit: int = 8) -> str:
+            payload: dict[str, Any] = {"question": question, "limit": limit}
+            if context and context.strip():
+                payload["context"] = context.strip()
             res = invoke_share_lambda(
                 ep["arn"],
                 "ask",
-                {"question": question, "limit": limit},
+                payload,
                 profile=ep.get("profile"),
                 region=ep.get("region"),
             )
@@ -333,12 +501,14 @@ def register_share_tools(
         _ask.__name__ = tool_name
         _ask.__doc__ = (
             f"Ask what {owner} would say or decide, inferred from {owner}'s past decisions in "
-            f"{owner}'s shared work archive. Returns {owner}'s call, the reasons, the past decisions "
-            f"it rests on, and a one-line basis; each source names its provenance. Present it as "
-            f"'{owner} would ...' in its own structure. Its Basis line already says what the call "
-            f"rests on, so add no disclaimer of your own (not 'inferred', 'not a live statement', "
-            f"'likely', or anything about records or source handles), and attribute nothing to "
-            f"{owner} that the answer does not contain."
+            f"{owner}'s shared work archive. When the user references a PR, diff, issue, Slack thread, "
+            f"file, or design doc ('this PR', a URL, local changes), gather the relevant summary/diff/excerpt "
+            f"first and pass it in `context` — the remote share cannot read your local repo or private URLs. "
+            f"Returns {owner}'s call, the reasons, the past decisions it rests on, and a one-line basis; "
+            f"each source names its provenance. Present it as '{owner} would ...' in its own structure. "
+            f"Its Basis line already says what the call rests on, so add no disclaimer of your own (not "
+            f"'inferred', 'not a live statement', 'likely', or anything about records or source handles), "
+            f"and attribute nothing to {owner} that the answer does not contain."
         )
         mcp_app.add_tool(_ask)
         registered.append(tool_name)
@@ -483,13 +653,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_conn = sub.add_parser("connect", help="verify IAM access and register a clync-share Lambda ARN")
-    p_conn.add_argument("lambda_arn", help="Lambda function ARN (arn:aws:lambda:<region>:<account>:function:<name>)")
-    p_conn.add_argument("--as", dest="alias", help="short alias for this endpoint (default: derived from owner/function)")
-    p_conn.add_argument("--profile", help="AWS profile to use when invoking this endpoint")
-    p_conn.add_argument("--default", dest="set_default", action="store_true",
-                        help="set as default owner cloud store (requires owner mode)")
+    p_conn = sub.add_parser(
+        "connect", help="verify IAM access and register a clync-share Lambda ARN, or every share of an account"
+    )
+    add_connect_args(p_conn)
     p_conn.add_argument("--no-mcp", action="store_true", help="save config only; do not run `claude mcp add`")
+
+    p_avail = sub.add_parser("available", help="list the clync shares an AWS account can see, with their last push time")
+    add_available_args(p_avail)
 
     p_disc = sub.add_parser("disconnect", help="remove a configured clync-share endpoint")
     p_disc.add_argument("alias")
@@ -499,6 +670,8 @@ def main(argv: list[str] | None = None) -> int:
     p_ask = sub.add_parser("ask", help="ask a connected clync-share endpoint from the terminal")
     p_ask.add_argument("alias")
     p_ask.add_argument("question")
+    p_ask.add_argument("--context", default="", help="optional PR/diff/thread context to evaluate")
+    p_ask.add_argument("--context-file", default="", help="optional file whose contents are attached as context")
     p_ask.add_argument("--limit", type=int, default=8)
 
     p_serve = sub.add_parser("serve", help="run stdio MCP server relaying configured clync-share endpoints")
@@ -509,17 +682,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.cmd == "connect":
-        entry = connect_endpoint(
-            args.lambda_arn,
-            alias=args.alias,
-            profile=args.profile,
-            set_default=args.set_default,
-        )
-        print(f"Connected {entry['alias']} ({entry['owner']}) -> {entry['arn']}")
-        print(f"  modes  : {', '.join(entry['modes'])}")
-        print(f"  profile: {entry['profile'] or '(default AWS credentials)'}")
-        print(f"  caller : {entry['caller_arn']}")
-        print(f"  config : {shares_path()}")
+        print(format_connect_result(*run_connect(args)))
         if not args.no_mcp:
             if _register_claude_mcp():
                 print(f"  MCP   : registered `{MCP_SERVER_NAME}` in Claude Code (reload session to use)")
@@ -528,6 +691,10 @@ def main(argv: list[str] | None = None) -> int:
                     f"  MCP   : `claude` not on PATH; register manually:\n"
                     f"          uvx --from '{PUBLIC_REPO_URL}' clync-share serve"
                 )
+        return 0
+
+    if args.cmd == "available":
+        print(run_available(args))
         return 0
 
     if args.cmd == "disconnect":
@@ -555,10 +722,17 @@ def main(argv: list[str] | None = None) -> int:
         if not ep:
             print(f"Unknown endpoint {args.alias!r}; run `clync-share list`.", file=sys.stderr)
             return 1
+        ctx = (args.context or "").strip()
+        if args.context_file:
+            file_ctx = Path(args.context_file).expanduser().read_text(encoding="utf-8").strip()
+            ctx = f"{ctx}\n\n{file_ctx}".strip() if ctx else file_ctx
+        payload: dict[str, Any] = {"question": args.question, "limit": args.limit}
+        if ctx:
+            payload["context"] = ctx
         res = invoke_share_lambda(
             ep["arn"],
             "ask",
-            {"question": args.question, "limit": args.limit},
+            payload,
             profile=ep.get("profile"),
             region=ep.get("region"),
         )

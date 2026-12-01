@@ -143,6 +143,9 @@ PLIST_PATH = Path.home() / "Library/LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
 PG_LAUNCHD_LABEL = "io.clync.postgres"
 PG_PLIST_PATH = PLIST_PATH.with_name(f"{PG_LAUNCHD_LABEL}.plist")
 SCHED_LOG = DATA_HOME / "scheduled.log"
+SHARE_PUSH_FILE = DATA_HOME / "share_daily_push.json"  # owners whose clync-share the daily job pushes
+NOTIFIER_APP = Path.home() / "Applications" / "ClyncNotifier.app"
+NOTIFIER_ID = "io.clync.notifier"
 LATE_THRESHOLD_H = 25  # a >25h gap since last success means a daily run was missed
 
 
@@ -1215,10 +1218,69 @@ def ingest_chatgpt(profile: str, full: bool = False, projects_only: bool = False
 
 
 # --------------------------------------------------------------------------- #
-# macOS notifications — technique replicated from the user's validated sched.py
-# (detached osascript in a NEW SESSION so a launchd-fired notification survives
-# to render; a plain detached Popen is reaped before NotificationCenter shows it).
+# macOS notifications — native ClyncNotifier.app (UNUserNotificationCenter +
+# custom clync icon + click-to-open report). Falls back to osascript banner
+# when the helper is absent or unauthorized; modal dialogs are reserved for
+# failures only.
 # --------------------------------------------------------------------------- #
+def install_notifier_app(dest: Path = NOTIFIER_APP) -> Path:
+    """Compile and sign the lightweight macOS notification helper with the clync icon."""
+    import platform
+    import shutil
+    import tempfile
+
+    if dest.exists():
+        info_path = dest / "Contents/Info.plist"
+        if info_path.exists():
+            info = plistlib.loads(info_path.read_bytes())
+            if info.get("CFBundleIdentifier") != NOTIFIER_ID:
+                raise FileExistsError(f"Refusing to overwrite unrelated app: {dest}")
+    contents = dest / "Contents"
+    exe = contents / "MacOS/ClyncNotifier"
+    res = contents / "Resources"
+    exe.parent.mkdir(parents=True, exist_ok=True)
+    res.mkdir(parents=True, exist_ok=True)
+    info = {
+        "CFBundleIdentifier": NOTIFIER_ID,
+        "CFBundleExecutable": exe.name,
+        "CFBundleIconFile": "AppIcon",
+        "CFBundleName": "clync",
+        "CFBundleDisplayName": "clync",
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": "1.0",
+        "CFBundleVersion": "1",
+        "LSMinimumSystemVersion": "13.0",
+        "LSUIElement": True,
+    }
+    (contents / "Info.plist").write_bytes(plistlib.dumps(info))
+    svg = REPO_DIR / "macos/icon.svg"
+    if svg.exists() and shutil.which("rsvg-convert") and shutil.which("iconutil"):
+        with tempfile.TemporaryDirectory() as td:
+            iconset = Path(td) / "AppIcon.iconset"
+            iconset.mkdir()
+            for sz in (16, 32, 64, 128, 256, 512):
+                subprocess.run(
+                    ["rsvg-convert", "-w", str(sz), "-h", str(sz), str(svg), "-o", str(iconset / f"icon_{sz}x{sz}.png")],
+                    check=True,
+                )
+                subprocess.run(
+                    ["rsvg-convert", "-w", str(sz * 2), "-h", str(sz * 2), str(svg), "-o", str(iconset / f"icon_{sz}x{sz}@2x.png")],
+                    check=True,
+                )
+            subprocess.run(["iconutil", "-c", "icns", str(iconset), "-o", str(res / "AppIcon.icns")], check=True)
+    swift_src = REPO_DIR / "macos/ClyncNotifier.swift"
+    subprocess.run(
+        [
+            "xcrun", "swiftc", "-O", "-swift-version", "5",
+            "-target", f"{platform.machine()}-apple-macosx13.0",
+            str(swift_src), "-o", str(exe),
+        ],
+        check=True,
+    )
+    subprocess.run(["codesign", "--force", "--sign", "-", str(dest)], check=True)
+    return dest
+
+
 def _osa(script: str) -> None:
     try:
         subprocess.Popen(["osascript", "-e", script], stdin=subprocess.DEVNULL,
@@ -1229,17 +1291,73 @@ def _osa(script: str) -> None:
 
 
 def _q(text: str) -> str:
-    return text.replace("\\", "\\\\").replace('"', '\\"')
+    return text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
 
 
-def notify(level: str, title: str, message: str) -> None:
-    """level: ok | warn | fail. Banner (with sound) + an OK dialog."""
-    sound = "Glass" if level == "ok" else "Sosumi"
-    icon = {"fail": "stop", "warn": "caution"}.get(level, "note")
-    _osa(f'display notification "{_q(message)}" with title "{_q(title)}" '
-         f'sound name "{sound}"')
-    _osa(f'display dialog "{_q(message)}" with title "{_q(title)}" '
-         f'buttons {{"OK"}} default button "OK" with icon {icon}')
+NOTIFY_OK = "ok"
+NOTIFY_WARN = "warn"
+NOTIFY_FAIL = "fail"
+
+
+def _notifier_auth_status(exe: Path) -> str:
+    try:
+        r = subprocess.run([str(exe), "--check-auth"], capture_output=True, text=True, timeout=3)
+        return r.stdout.strip() if r.returncode == 0 else "error"
+    except Exception:
+        return "error"
+
+
+def notify(
+    level: str,
+    title: str,
+    message: str,
+    *,
+    subtitle: str = "",
+    group: str | None = None,
+    open_path: Path | str | None = None,
+) -> None:
+    """level: ok | warn | fail. Native macOS notification banner; modal dialog only on fail."""
+    sound = "Glass" if level == NOTIFY_OK else "Sosumi"
+    exe = NOTIFIER_APP / "Contents/MacOS/ClyncNotifier"
+    delivered_native = False
+    if exe.exists():
+        status = _notifier_auth_status(exe)
+        if status in ("authorized", "provisional", "notDetermined"):
+            cmd = [str(exe), "--title", title, "--body", message, "--sound", sound]
+            if subtitle:
+                cmd += ["--subtitle", subtitle]
+            if group:
+                cmd += ["--group", group]
+            if open_path:
+                cmd += ["--open", str(open_path)]
+            try:
+                subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                delivered_native = True
+            except Exception as e:  # a notification failure must not mask the real outcome
+                print(f"WARN ClyncNotifier failed: {e}", file=sys.stderr)
+        elif status == "denied":
+            print(
+                "WARN macOS notifications are disabled for 'clync' — enable them in "
+                "System Settings -> Notifications -> clync",
+                file=sys.stderr,
+            )
+    if not delivered_native:
+        sub_part = f' subtitle "{_q(subtitle)}"' if subtitle else ""
+        _osa(
+            f'display notification "{_q(message)}" with title "{_q(title)}"{sub_part} '
+            f'sound name "{sound}"'
+        )
+    if level == NOTIFY_FAIL:
+        _osa(
+            f'display dialog "{_q(message)}" with title "{_q(title)}" '
+            f'buttons {{"OK"}} default button "OK" with icon stop'
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -1501,6 +1619,20 @@ def cmd_scheduled(args) -> int:
                "Mac was likely asleep/off. Synced now.")
     if err:
         raise err
+    # The share pushes run after the dream pass so they carry tonight's insights, and they run whatever
+    # the dream pass does: a dream failure has already notified, and is re-raised once they are done.
+    dream_error = None
+    try:
+        rc = _scheduled_dream(args)
+    except Exception as e:
+        dream_error, rc = e, 1
+    pushes_failed = _scheduled_share_pushes()
+    if dream_error is not None:
+        raise dream_error
+    return rc or int(pushes_failed > 0)
+
+
+def _scheduled_dream(args) -> int:
     if args.no_dream:
         print("[scheduled] sync and index ok; dream disabled")
         return 0
@@ -1540,6 +1672,38 @@ def cmd_scheduled(args) -> int:
     print(f"[scheduled] ok; dream calls={report['calls']} "
           f"changed={report['changed']} topics={report['topics_touched']}")
     return 0
+
+
+def share_push_owners() -> list[str]:
+    """Owners whose `clync-share` the daily job pushes (`cloud/deploy.py daily-push-on`)."""
+    if not SHARE_PUSH_FILE.exists():
+        return []
+    return sorted(json.loads(SHARE_PUSH_FILE.read_text())["owners"])
+
+
+def set_share_push(owner: str, on: bool) -> None:
+    owners = set(share_push_owners())
+    if on:
+        owners.add(owner)
+    else:
+        owners.discard(owner)
+    SHARE_PUSH_FILE.write_text(json.dumps({"owners": sorted(owners)}) + "\n")
+
+
+def _scheduled_share_pushes() -> int:
+    """Push each owner's share with the command an owner runs by hand, so the saved scope, topic decision and
+    leftover hold apply unchanged. A push that exits non-zero alerts loudly; returns how many did."""
+    failed = 0
+    for owner in share_push_owners():
+        r = subprocess.run(
+            [sys.executable, str(REPO_DIR / "cloud" / "deploy.py"), "push", "--owner", owner, "--scheduled"],
+            cwd=REPO_DIR, stderr=subprocess.PIPE, text=True)
+        sys.stderr.write(r.stderr)
+        if r.returncode:
+            failed += 1
+            reason = next((ln for ln in reversed(r.stderr.splitlines()) if ln.strip()), f"exit {r.returncode}")
+            notify("fail", f"clync share push failed ({owner})", reason[:300])
+    return failed
 
 
 def cmd_search(args) -> int:
@@ -2038,6 +2202,9 @@ def cmd_setup(args) -> int:
     print("✓ MCP server registered with Claude Code (user scope)")
 
     cmd_install(args)  # launchd daily job (prints its own lines)
+    if sys.platform == "darwin" and (REPO_DIR / "macos/ClyncNotifier.swift").exists():
+        install_notifier_app()
+        print(f"✓ notifier app: {NOTIFIER_APP}")
 
     _relink(SKILL_LINK, REPO_DIR / "skill")
     print(f"✓ skill: {SKILL_LINK} -> skill/  (resolves to {SKILL_LINK.resolve()})")
@@ -2131,12 +2298,7 @@ def _share_client():
 
 def cmd_connect(args) -> int:
     sc = _share_client()
-    entry = sc.connect_endpoint(
-        args.lambda_arn,
-        alias=args.alias,
-        profile=args.profile,
-        set_default=args.set_default,
-    )
+    connected, skipped = sc.run_connect(args)
     if (
         SKILL_LINK.is_symlink()
         and SKILL_LINK.resolve() == (REPO_DIR / "skill").resolve()
@@ -2145,12 +2307,13 @@ def cmd_connect(args) -> int:
     ):
         _relink(CONNECT_SKILL_LINK, REPO_DIR / "skill-connect")
         print(f"✓ connect skill: {CONNECT_SKILL_LINK} -> skill-connect/")
-    print(f"Connected {entry['alias']} ({entry['owner']}) -> {entry['arn']}")
-    print(f"  modes  : {', '.join(entry['modes'])}")
-    print(f"  profile: {entry['profile'] or '(default AWS credentials)'}")
-    print(f"  caller : {entry['caller_arn']}")
-    print(f"  config : {sc.shares_path()}")
+    print(sc.format_connect_result(connected, skipped))
     print("Reload existing MCP clients to expose the connected endpoint.")
+    return 0
+
+
+def cmd_available(args) -> int:
+    print(_share_client().run_available(args))
     return 0
 
 
@@ -2184,11 +2347,79 @@ def cmd_ask(args) -> int:
     if not ep:
         print(f"Unknown clync-share endpoint {args.alias!r}; run `clync shares`.", file=sys.stderr)
         return 1
+    ctx = (args.context or "").strip()
+    if args.context_file:
+        file_ctx = Path(args.context_file).expanduser().read_text(encoding="utf-8").strip()
+        ctx = f"{ctx}\n\n{file_ctx}".strip() if ctx else file_ctx
+    payload = {"question": args.question, "limit": args.limit}
+    if ctx:
+        payload["context"] = ctx
     res = sc.invoke_share_lambda(
-        ep["arn"], "ask", {"question": args.question, "limit": args.limit},
+        ep["arn"], "ask", payload,
         profile=ep.get("profile"), region=ep.get("region"))
     print(sc._format_ask_response(ep.get("owner", args.alias), res))
     return 0
+
+
+VOICE_DEFAULT_MODEL = "sonnet"
+
+
+def add_trace_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("target", help="Slack permalink (https://.../archives/C.../p...) or CHANNEL:TS")
+    parser.add_argument("--owner", default="", help="owner short slug (auto-detected if only one exists)")
+    parser.add_argument("--profile", default="", help="AWS profile in the owner's hosting account")
+    parser.add_argument("--no-resolve", action="store_true", help="skip calling resolve_citation on citation handles")
+    parser.add_argument("--json", action="store_true", help="output raw JSON")
+
+
+def add_voice_args(parser: argparse.ArgumentParser) -> None:
+    vsub = parser.add_subparsers(dest="voice_action", required=True)
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--owner", default="", help="owner short slug (auto-detected if only one exists)")
+    common.add_argument("--profile", default="", help="AWS profile in the owner's hosting account")
+
+    ps = vsub.add_parser("show", parents=[common], help="print your current stance & voice profile from S3")
+    ps.add_argument("--json", action="store_true", help="output raw JSON")
+
+    pb = vsub.add_parser(
+        "build",
+        parents=[common],
+        help="distill stance principles & voice guide from your in-scope clync history via headless claude -p",
+    )
+    pb.add_argument("--samples", default="", help="optional file of your own human-facing messages (Slack/GitHub/email)")
+    pb.add_argument("--from-gh", action="store_true", help="also sample your recent GitHub PR/issue comments locally via gh")
+    pb.add_argument("--model", default=VOICE_DEFAULT_MODEL, help=f"claude CLI model (default: {VOICE_DEFAULT_MODEL})")
+    pb.add_argument("--upload", action="store_true", help="upload directly to S3 after building (otherwise saves locally)")
+
+    ped = vsub.add_parser("edit", parents=[common], help="open your live S3 stance & voice profile in $EDITOR and upload on save")
+    ped.add_argument("--draft", action="store_true", help="open the local `clync voice build` draft instead of live S3")
+
+    pset = vsub.add_parser("set", parents=[common], help="upload stance and/or voice files directly to S3")
+    pset.add_argument("--stance-file", default="", help="markdown/text file of your general decision principles")
+    pset.add_argument("--voice-file", default="", help="markdown/text file of your human-facing voice guide")
+
+    vsub.add_parser("clear", parents=[common], help="remove your uploaded stance & voice profile from S3")
+
+
+def _cloud_deploy():
+    cloud_dir = str(Path(__file__).resolve().parent / "cloud")
+    if cloud_dir not in sys.path:
+        sys.path.insert(0, cloud_dir)
+    import deploy
+
+    return deploy
+
+
+def cmd_asks(args) -> int:
+    return _cloud_deploy().cmd_asks(args)
+
+
+def cmd_trace(args) -> int:
+    return _cloud_deploy().cmd_trace(args)
+
+
+def cmd_voice(args) -> int:
+    return _cloud_deploy().cmd_voice(args)
 
 
 def cmd_resolve_citation(args) -> int:
@@ -2456,13 +2687,13 @@ def main() -> int:
     sp.add_argument("--tail", type=int, default=15, help="log lines to show")
     sp.set_defaults(func=cmd_status)
 
-    sp = sub.add_parser("connect", help="connect an IAM-authenticated clync-share Lambda ARN")
-    sp.add_argument("lambda_arn", help="Lambda ARN (arn:aws:lambda:<region>:<account>:function:<name>)")
-    sp.add_argument("--as", dest="alias", help="short alias for this endpoint")
-    sp.add_argument("--profile", help="AWS profile to use for this endpoint")
-    sp.add_argument("--default", dest="set_default", action="store_true",
-                    help="mark as default cloud owner archive")
+    sp = sub.add_parser("connect", help="connect an IAM-authenticated clync-share Lambda ARN, or every share of an account")
+    _share_client().add_connect_args(sp)
     sp.set_defaults(func=cmd_connect)
+
+    sp = sub.add_parser("available", help="list the clync shares an AWS account can see, with their last push time")
+    _share_client().add_available_args(sp)
+    sp.set_defaults(func=cmd_available)
 
     sp = sub.add_parser("disconnect", help="remove a connected clync-share endpoint")
     sp.add_argument("alias")
@@ -2474,6 +2705,8 @@ def main() -> int:
     sp = sub.add_parser("ask", help="ask a connected clync-share endpoint")
     sp.add_argument("alias")
     sp.add_argument("question")
+    sp.add_argument("--context", default="", help="optional PR/diff/thread context to evaluate")
+    sp.add_argument("--context-file", default="", help="optional file whose contents are attached as context")
     sp.add_argument("--limit", type=int, default=8)
     sp.set_defaults(func=cmd_ask)
 
@@ -2481,6 +2714,24 @@ def main() -> int:
     sp.add_argument("handle")
     sp.add_argument("--as", dest="alias", help="owner endpoint alias")
     sp.set_defaults(func=cmd_resolve_citation)
+
+    sp = sub.add_parser("asks", help="list questions asked of your share / Slack bot (owner account)")
+    sp.add_argument("--owner", default="", help="owner short slug (auto-detected if only one exists)")
+    sp.add_argument("--profile", default="", help="AWS profile in the owner's hosting account")
+    sp.add_argument("--limit", type=int, default=20, help="maximum records to show (default: 20)")
+    sp.add_argument("--since", default="", help="only show asks on or after YYYY-MM-DD (UTC)")
+    sp.add_argument("--surface", choices=["slack", "mcp"], default="", help="filter by surface")
+    sp.add_argument("--full", action="store_true", help="show full answers and citation handles")
+    sp.add_argument("--json", action="store_true", help="output raw JSON")
+    sp.set_defaults(func=cmd_asks)
+
+    sp = sub.add_parser("trace", help="reverse-trace a Slack bot link to its AWS S3 log and resolved citations")
+    add_trace_args(sp)
+    sp.set_defaults(func=cmd_trace)
+
+    sp = sub.add_parser("voice", help="build, inspect, edit, or clear your bot's private stance & voice profile")
+    add_voice_args(sp)
+    sp.set_defaults(func=cmd_voice)
 
     args = p.parse_args()
     return args.func(args)
