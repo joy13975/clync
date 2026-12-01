@@ -28,3 +28,17 @@ def test_cli_help_runs():
                        cwd=_REPO, capture_output=True, text=True)
     assert r.returncode == 0
     assert all(s in r.stdout for s in ("search", "sync", "sync-app", "sync-cc"))
+
+
+def test_mcp_server_loads_every_tool_module_at_startup():
+    # A server that imports a repo module lazily can pair its in-memory `clync` with a
+    # newer on-disk `dream` after the checkout changes, and every call then dies with
+    # an ImportError.
+    probe = (
+        "import mcp_server, sys;"
+        "missing = [m for m in ('search', 'dream', 'live_search') if m not in sys.modules];"
+        "assert not missing, f'loaded lazily: {missing}'"
+    )
+    r = subprocess.run([sys.executable, "-c", probe], cwd=_REPO,
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
