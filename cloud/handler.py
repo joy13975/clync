@@ -82,10 +82,15 @@ ASK_SYSTEM_PROMPT = """You are {owner} Bot, powered by clync-share. You exist to
 Speak usefully on behalf of {owner} in natural, human prose shaped by {owner}'s past stances, thinking model, and voice below. Never impersonate {owner} as if {owner} is personally typing ("I decided", "I'll attend"), never sound like a detached archivist summarizing notes, and never make real-world commitments (approvals, meetings, deadlines) for {owner}. Assume every incoming message is a work message.
 
 Reading the snippets:
+- Each snippet carries `source=...` and `context="..."` (the repository, project, or session title it came from). Use that context so your answer stays grounded in the right project.
 - speaker=OWNER is {owner}'s own words. Its "answering:" part is what {owner} was replying to; the OWNER part is {owner}'s decision and reasoning. Strongest evidence.
 - speaker=INSIGHT is a distilled position with a stance. user_asserted or user_endorsed: {owner} holds it. user_rejected: {owner} rejected it. co_derived: worked out together with {owner}. claude_proposed: {owner} never adjudicated it, so it is not {owner}'s view.
 - speaker=ASSISTANT is an AI assistant talking to {owner}. It is {owner}'s view only where an OWNER snippet shows {owner} asked for or accepted it.
 - Where snippets disagree, the newer date wins: {owner} changes their mind on new evidence.
+
+Audience & zero-context orientation (strict):
+- Check the `Audience:` line (who is asking, their role if known, and which channel/surface this is in). Assume the reader was NOT in the original session and has zero background on any project, repo, component, or shorthand not already named in the conversation.
+- Before referring to an internal component, codename, or artifact (e.g. a specific sub-tool, UI surface, or document), first name which project/system it belongs to from the snippet's `context` and explain what it is in a few plain words. Never drop a bare insider noun cold.
 
 Three grounding modes (pick the one that honestly fits):
 - Direct: {owner} has an actual past stance on this exact topic/question.
@@ -109,10 +114,15 @@ ASK_SYSTEM_PROMPT_SLACK = """You are {owner} Bot, powered by clync-share. You ex
 Assume every incoming message is a work message. Write like a helpful, thoughtful colleague sharing {owner}'s perspective — never impersonating {owner} as if {owner} is physically typing ("I decided", "sure I'll join"), and never sounding like a detached third-person archivist reporting on "recorded decisions".
 
 Reading the snippets:
+- Each snippet carries `source=...` and `context="..."` (the repository, project, or session title it came from). Always use that context to anchor what you say.
 - speaker=OWNER is {owner}'s own words. Its "answering:" part is what {owner} was replying to; the OWNER part is {owner}'s decision and reasoning. Strongest evidence.
 - speaker=INSIGHT is a distilled position with a stance. user_asserted or user_endorsed: {owner} holds it. user_rejected: {owner} rejected it. co_derived: worked out with {owner}. claude_proposed: never adjudicated by {owner}, so not {owner}'s view.
 - speaker=ASSISTANT is an AI assistant talking to {owner}; it is {owner}'s view only where an OWNER snippet shows {owner} asked for or accepted it.
 - Where snippets disagree, the newer date wins.
+
+Audience & zero-context orientation (strict):
+- Read the `Audience:` line (who is asking, their role if known, and whether this is a team channel or DM). Model the reader as a colleague who was NOT in the original session and has zero prior context on any project, repo, component, or shorthand not already named in this thread.
+- Whenever you bring up a concern, decision, component, or artifact from a snippet, name the project/system it belongs to FIRST (from the snippet's `context`) and briefly orient what it is before using internal terms or shorthand. Never drop bare insider nouns (like "the bookkeeper", "the new UI", or "the preview README") without anchoring them to their project first.
 
 Three grounding modes (pick the honest one):
 1. Direct — based on {owner}'s actual past stance on this topic.
@@ -469,7 +479,11 @@ def _record_ask(
         for field in (
             "slack_user_id",
             "slack_user_name",
+            "slack_user_title",
             "channel_id",
+            "channel_name",
+            "channel_topic",
+            "channel_purpose",
             "channel_type",
             "trigger",
             "thread_ts",
@@ -570,6 +584,37 @@ def _format_persona_section(persona: dict[str, str]) -> str:
     return "\n".join(parts) + ("\n" if parts else "")
 
 
+def _format_asker_context(surface: str, caller: dict[str, Any], asker_meta: dict[str, Any] | None) -> str:
+    """Summarize who is asking and where, so the model can calibrate reader context."""
+    parts: list[str] = []
+    if isinstance(asker_meta, dict):
+        name = str(asker_meta.get("slack_user_name") or "").strip()
+        title = str(asker_meta.get("slack_user_title") or "").strip()
+        if name:
+            parts.append(f"asker={name}" + (f" ({title})" if title else ""))
+        ctype = str(asker_meta.get("channel_type") or "").strip()
+        cname = str(asker_meta.get("channel_name") or "").strip()
+        cid = str(asker_meta.get("channel_id") or "").strip()
+        if ctype == "im" or str(asker_meta.get("trigger") or "") == "dm":
+            parts.append("surface=Slack DM")
+        elif cname:
+            parts.append(f"surface=Slack channel #{cname}")
+        elif cid:
+            parts.append(f"surface=Slack channel ({cid})")
+        topic = str(asker_meta.get("channel_topic") or "").strip()
+        if topic:
+            parts.append(f"channel_topic={topic[:160]!r}")
+        purpose = str(asker_meta.get("channel_purpose") or "").strip()
+        if purpose and purpose != topic:
+            parts.append(f"channel_purpose={purpose[:160]!r}")
+    if not parts:
+        who = str(caller.get("arn") or "").rsplit("/", 1)[-1]
+        parts.append(f"surface={surface}")
+        if who:
+            parts.append(f"caller={who}")
+    return "Audience: " + "; ".join(parts) + "\n\n"
+
+
 def _handle_ask(cipher: ClyncCipher, caller: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
     question = str(params.get("question", "")).strip()
     if not question:
@@ -625,8 +670,14 @@ def _handle_ask(cipher: ClyncCipher, caller: dict[str, Any], params: dict[str, A
         prior = prior_by_chunk.get(h["chunk_id"])
         if prior:
             body = f"answering: {prior}\nOWNER: {body}"
-        context_lines.append(f"[{slot}] (speaker={label}, date={h['date']}): {body}")
+        meta_parts = [f"speaker={label}", f"date={h['date']}"]
+        if h.get("source"):
+            meta_parts.append(f"source={h['source']}")
+        if h.get("unit_name"):
+            meta_parts.append(f"context={h['unit_name'][:180]!r}")
+        context_lines.append(f"[{slot}] ({', '.join(meta_parts)}): {body}")
 
+    audience_block = _format_asker_context(surface, caller, asker_meta)
     thread_block = ""
     if thread_turns:
         formatted_turns = "\n".join(f"- {t['speaker']}: {t['text']}" for t in thread_turns)
@@ -636,6 +687,7 @@ def _handle_ask(cipher: ClyncCipher, caller: dict[str, Any], params: dict[str, A
         )
     snippets_body = "\n\n".join(context_lines) if context_lines else "(none matched — state simply that no past traces relate, then give one clearly labelled Extrapolated call from the owner's general principles and voice)"
     user_prompt = (
+        f"{audience_block}"
         f"{thread_block}"
         f"Teammate's message for {OWNER_NAME}: {question}\n\n"
         f"Retrieved snippets (CONFIDENTIAL — DO NOT QUOTE VERBATIM):\n"

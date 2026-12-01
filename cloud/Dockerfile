@@ -7,8 +7,8 @@ RUN pip install --no-cache-dir \
     "cryptography==44.0.2" \
     "boto3>=1.35"
 
+COPY model/ ${LAMBDA_TASK_ROOT}/model/
 COPY clync_cipher.py ${LAMBDA_TASK_ROOT}/
 COPY handler.py ${LAMBDA_TASK_ROOT}/
-COPY model/ ${LAMBDA_TASK_ROOT}/model/
 
 CMD ["handler.lambda_handler"]

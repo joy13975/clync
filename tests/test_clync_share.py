@@ -652,7 +652,7 @@ def test_slack_bridge_role_may_only_call_ask_and_slack_format_strips_slots_while
                 "unit_id": "u1",
                 "msg_idx": 0,
                 "source": "claude_code",
-                "unit_name": "design",
+                "unit_name": "[infra-repo] Serverless deploy design",
                 "sender": "user",
                 "date": "2026-11-20",
                 "dense_sim": 0.9,
@@ -668,7 +668,15 @@ def test_slack_bridge_role_may_only_call_ask_and_slack_format_strips_slots_while
             "params": {
                 "question": "Should we use EC2?",
                 "format": handler.ASK_FORMAT_SLACK,
-                "asker": {"slack_user_id": "U_BOB", "slack_user_name": "Bob", "channel_id": "C_ALLOW", "trigger": "mention"},
+                "asker": {
+                    "slack_user_id": "U_BOB",
+                    "slack_user_name": "Bob",
+                    "slack_user_title": "Backend Engineer",
+                    "channel_id": "C_ALLOW",
+                    "channel_name": "dev-chat",
+                    "channel_topic": "Service architecture discussions",
+                    "trigger": "mention",
+                },
                 "thread_context": [{"speaker": "teammate", "text": "Earlier we talked about idle cost."}],
             },
             "auth": auth,
@@ -678,7 +686,10 @@ def test_slack_bridge_role_may_only_call_ask_and_slack_format_strips_slots_while
     assert not res.get(handler.ERROR_KEY)
     assert "*Ship it.*" in res["answer"] and "**" not in res["answer"] and "[S1]" not in res["answer"]
     assert len(res["citations"]) == 1 and len(db_calls) == 1
-    assert "Earlier we talked about idle cost." in captured["messages"][0]["content"][0]["text"]
+    prompt_text = captured["messages"][0]["content"][0]["text"]
+    assert "Earlier we talked about idle cost." in prompt_text
+    assert "[infra-repo] Serverless deploy design" in prompt_text
+    assert "Bob" in prompt_text and "#dev-chat" in prompt_text and "Service architecture discussions" in prompt_text
     assert len(s3_puts) == 1 and s3_puts[0]["Bucket"] == "owner-bucket"
     saved_ask = json.loads(s3_puts[0]["Body"].decode("utf-8"))
     assert saved_ask["question"] == "Should we use EC2?"
@@ -814,6 +825,16 @@ def test_slack_bot_channel_allowlist_dm_and_thread_followup(monkeypatch):
     asked: list[tuple[str, list]] = []
     monkeypatch.setattr(
         slack_bot,
+        "_lookup_user_info",
+        lambda uid: {"name": "Bob", "title": "Infra Eng"},
+    )
+    monkeypatch.setattr(
+        slack_bot,
+        "_lookup_channel_info",
+        lambda cid, *, is_dm: {} if is_dm else {"channel_name": "eng-dev", "channel_topic": "Platform decisions"},
+    )
+    monkeypatch.setattr(
+        slack_bot,
         "_slack_get",
         lambda _m, p, **kw: {
             "ok": True,
@@ -824,7 +845,6 @@ def test_slack_bot_channel_allowlist_dm_and_thread_followup(monkeypatch):
             ],
         },
     )
-    monkeypatch.setattr(slack_bot, "_lookup_user_name", lambda uid: "Bob")
     monkeypatch.setattr(
         slack_bot,
         "_ask_share",
@@ -838,7 +858,8 @@ def test_slack_bot_channel_allowlist_dm_and_thread_followup(monkeypatch):
         }
     )
     assert asked[0][0] == "what about cold starts?" and len(asked[0][1]) == 2
-    assert asked[0][2]["slack_user_name"] == "Bob" and asked[0][2]["slack_user_id"] == "U1"
+    assert asked[0][2]["slack_user_name"] == "Bob" and asked[0][2]["slack_user_title"] == "Infra Eng"
+    assert asked[0][2]["channel_name"] == "eng-dev" and asked[0][2]["channel_topic"] == "Platform decisions"
     posted_in_thread = [p for _, p in api_calls if p.get("thread_ts") == thread_root]
     assert len(posted_in_thread) == 1 and "Alice" in posted_in_thread[0]["text"]
     updated = [p for _, p in api_calls if p.get("ts") == placeholder_ts]

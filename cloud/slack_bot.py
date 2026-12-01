@@ -141,8 +141,10 @@ def build_slack_manifest(
                     "app_mentions:read",
                     "channels:history",
                     "channels:join",
+                    "channels:read",
                     "chat:write",
                     "groups:history",
+                    "groups:read",
                     "im:history",
                     "im:read",
                     "im:write",
@@ -461,16 +463,38 @@ def _read_dm_context(
     return turns
 
 
-def _lookup_user_name(user_id: str) -> str:
+def _lookup_user_info(user_id: str) -> dict[str, str]:
     if not user_id:
-        return ""
+        return {"name": "", "title": ""}
     try:
         info = _slack_get("users.info", {"user": user_id})
     except (RuntimeError, urllib.error.URLError):
-        return ""
+        return {"name": "", "title": ""}
     user = info.get("user") or {}
     profile = user.get("profile") or {}
-    return str(profile.get("display_name") or profile.get("real_name") or user.get("real_name") or user.get("name") or "")
+    name = str(profile.get("display_name") or profile.get("real_name") or user.get("real_name") or user.get("name") or "")
+    title = str(profile.get("title") or "").strip()
+    return {"name": name, "title": title}
+
+
+def _lookup_channel_info(channel_id: str, *, is_dm: bool) -> dict[str, str]:
+    if not channel_id or is_dm:
+        return {}
+    try:
+        info = _slack_get("conversations.info", {"channel": channel_id})
+    except (RuntimeError, urllib.error.URLError):
+        return {}
+    ch = info.get("channel") or {}
+    out: dict[str, str] = {}
+    if ch.get("name"):
+        out["channel_name"] = str(ch["name"])
+    topic = str((ch.get("topic") or {}).get("value") or "").strip()
+    if topic:
+        out["channel_topic"] = topic[:200]
+    purpose = str((ch.get("purpose") or {}).get("value") or "").strip()
+    if purpose:
+        out["channel_purpose"] = purpose[:200]
+    return out
 
 
 def _react(method: str, channel: str, ts: str) -> None:
@@ -678,14 +702,18 @@ def _process_async_event(job: dict[str, Any]) -> dict[str, Any]:
 
     lang = detect_lang(question)
     reply_thread_ts = thread_ts if trigger == "dm" else (thread_ts or ts)
+    user_info = _lookup_user_info(user)
+    channel_info = _lookup_channel_info(channel, is_dm=(trigger == "dm"))
     asker = {
         "slack_user_id": user,
-        "slack_user_name": _lookup_user_name(user),
+        "slack_user_name": user_info["name"],
+        "slack_user_title": user_info["title"],
         "channel_id": channel,
         "channel_type": ev.get("channel_type") or ("im" if trigger == "dm" else "channel"),
         "trigger": trigger,
         "thread_ts": reply_thread_ts or "",
         "question_ts": ts,
+        **channel_info,
     }
     _react("reactions.add", channel, ts)
     placeholder_ts: str | None = None
