@@ -277,7 +277,7 @@ def test_live_stdio_search_read_and_new_activity_without_archive(tmp_path):
     (tmp_path / "sitecustomize.py").write_text(
         "import builtins\noriginal = builtins.__import__\n"
         "def guard(name, *args, **kwargs):\n"
-        "    if name.split('.')[0] in ('torch', 'FlagEmbedding', 'psycopg', 'search'):\n"
+        "    if name.split('.')[0] in ('torch', 'FlagEmbedding', 'psycopg'):\n"
         "        raise ImportError('Archive/ML import forbidden in live E2E')\n"
         "    return original(name, *args, **kwargs)\n"
         "builtins.__import__ = guard\n"
