@@ -24,6 +24,7 @@ import boto3
 from botocore.auth import SigV4Auth
 from botocore.awsrequest import AWSRequest
 from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
 
 SLACK_API_BASE = "https://slack.com/api"
 GITHUB_API_BASE = "https://api.github.com"
@@ -341,7 +342,7 @@ def _link_slack_reply(channel_id: str, reply_ts: str, *, ask_key: str, ask_id: s
             "link_slack_reply",
             {"channel_id": channel_id, "reply_ts": reply_ts, "ask_key": ask_key, "ask_id": ask_id},
         )
-    except Exception as exc:
+    except (BotoCoreError, ClientError, RuntimeError, ValueError) as exc:
         print(f"clync-slack: failed to link fallback reply_ts {reply_ts}: {exc}")
 
 
@@ -754,7 +755,7 @@ def _fetch_github_link(link: dict[str, str]) -> dict[str, str]:
     label = f"{owner}/{repo} {subkind} {rest}"
     try:
         token = _github_installation_token(owner)
-    except Exception as exc:
+    except (BotoCoreError, ClientError, urllib.error.URLError, ValueError) as exc:
         return {
             "kind": "github",
             "url": url,
