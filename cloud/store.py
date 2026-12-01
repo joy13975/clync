@@ -121,6 +121,7 @@ def search(
     repo_hmac: str | None,
     sender_hmacs: list[str] | None,
     per_unit: int,
+    since: str | None = None,
 ) -> list[dict[str, Any]]:
     """Hybrid dense+sparse RRF over `chunks`; `qd`/`qs` are already-rotated vector literals."""
     params: dict[str, Any] = {"qd": qd, "qlang": qlang, "per_unit": max(1, int(per_unit)), "src": source_hmac}
@@ -131,6 +132,9 @@ def search(
     if sender_hmacs:
         conds.append("sender_hmac = ANY(%(senders)s)")
         params["senders"] = sender_hmacs
+    if since:
+        conds.append("updated_at >= %(since)s::timestamptz")
+        params["since"] = since
     where = "WHERE " + " AND ".join(conds)
 
     n_sel = con.execute(
@@ -203,6 +207,53 @@ def search(
             "date": r["updated_at"].date().isoformat() if r["updated_at"] else None,
             "score": float(r["score"]),
             "dense_sim": float(r["dense_sim"]),
+        }
+        for r in rows
+    ]
+
+
+def recent_chunks(
+    con: psycopg.Connection,
+    *,
+    source_hmac: str,
+    exclude_source: bool,
+    sender_hmacs: list[str] | None,
+    since: str | None,
+    limit: int,
+    per_unit: int,
+) -> list[dict[str, Any]]:
+    """Newest chunks ordered by `updated_at DESC, msg_idx DESC`, capped per unit."""
+    lim = max(1, min(int(limit), 100))
+    pu = max(1, min(int(per_unit), 5))
+    params: dict[str, Any] = {"src": source_hmac, "lim": lim, "per_unit": pu}
+    conds = ["updated_at IS NOT NULL", "source_hmac <> %(src)s" if exclude_source else "source_hmac = %(src)s"]
+    if sender_hmacs:
+        conds.append("sender_hmac = ANY(%(senders)s)")
+        params["senders"] = sender_hmacs
+    if since:
+        conds.append("updated_at >= %(since)s::timestamptz")
+        params["since"] = since
+    where = "WHERE " + " AND ".join(conds)
+    rows = con.execute(
+        f"WITH ranked AS ("
+        f"  SELECT chunk_id, unit_id, msg_idx, chunk_idx, payload_ct, updated_at, "
+        f"         row_number() OVER (PARTITION BY unit_id ORDER BY updated_at DESC, msg_idx DESC NULLS LAST, chunk_idx ASC) AS rn "
+        f"  FROM chunks {where}"
+        f") "
+        f"SELECT chunk_id, unit_id, msg_idx, chunk_idx, payload_ct, updated_at "
+        f"FROM ranked WHERE rn <= %(per_unit)s "
+        f"ORDER BY updated_at DESC, msg_idx DESC NULLS LAST LIMIT %(lim)s",
+        params,
+    ).fetchall()
+    con.rollback()
+    return [
+        {
+            "chunk_id": r["chunk_id"],
+            "unit_id": r["unit_id"],
+            "msg_idx": r["msg_idx"],
+            "chunk_idx": r["chunk_idx"],
+            "payload_ct": r["payload_ct"],
+            "date": r["updated_at"].date().isoformat() if r["updated_at"] else None,
         }
         for r in rows
     ]

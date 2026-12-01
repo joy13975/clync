@@ -92,6 +92,7 @@ OPS = {
     "delete_units": store.delete_units,
     "delete_ranges": store.delete_ranges,
     "search": store.search,
+    "recent_chunks": store.recent_chunks,
     "answering": store.answering,
     "insert_citations": store.insert_citations,
     "get_citation": store.get_citation,

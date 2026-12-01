@@ -485,11 +485,14 @@ def register_share_tools(
         owner = ep.get("owner", alias)
         tool_name = f"ask_{alias.replace('-', '_')}"
 
-        def _ask(question: str, limit: int = 8) -> str:
+        def _ask(question: str, context: str = "", limit: int = 8) -> str:
+            payload: dict[str, Any] = {"question": question, "limit": limit}
+            if context and context.strip():
+                payload["context"] = context.strip()
             res = invoke_share_lambda(
                 ep["arn"],
                 "ask",
-                {"question": question, "limit": limit},
+                payload,
                 profile=ep.get("profile"),
                 region=ep.get("region"),
             )
@@ -498,12 +501,14 @@ def register_share_tools(
         _ask.__name__ = tool_name
         _ask.__doc__ = (
             f"Ask what {owner} would say or decide, inferred from {owner}'s past decisions in "
-            f"{owner}'s shared work archive. Returns {owner}'s call, the reasons, the past decisions "
-            f"it rests on, and a one-line basis; each source names its provenance. Present it as "
-            f"'{owner} would ...' in its own structure. Its Basis line already says what the call "
-            f"rests on, so add no disclaimer of your own (not 'inferred', 'not a live statement', "
-            f"'likely', or anything about records or source handles), and attribute nothing to "
-            f"{owner} that the answer does not contain."
+            f"{owner}'s shared work archive. When the user references a PR, diff, issue, Slack thread, "
+            f"file, or design doc ('this PR', a URL, local changes), gather the relevant summary/diff/excerpt "
+            f"first and pass it in `context` — the remote share cannot read your local repo or private URLs. "
+            f"Returns {owner}'s call, the reasons, the past decisions it rests on, and a one-line basis; "
+            f"each source names its provenance. Present it as '{owner} would ...' in its own structure. "
+            f"Its Basis line already says what the call rests on, so add no disclaimer of your own (not "
+            f"'inferred', 'not a live statement', 'likely', or anything about records or source handles), "
+            f"and attribute nothing to {owner} that the answer does not contain."
         )
         mcp_app.add_tool(_ask)
         registered.append(tool_name)
@@ -665,6 +670,8 @@ def main(argv: list[str] | None = None) -> int:
     p_ask = sub.add_parser("ask", help="ask a connected clync-share endpoint from the terminal")
     p_ask.add_argument("alias")
     p_ask.add_argument("question")
+    p_ask.add_argument("--context", default="", help="optional PR/diff/thread context to evaluate")
+    p_ask.add_argument("--context-file", default="", help="optional file whose contents are attached as context")
     p_ask.add_argument("--limit", type=int, default=8)
 
     p_serve = sub.add_parser("serve", help="run stdio MCP server relaying configured clync-share endpoints")
@@ -715,10 +722,17 @@ def main(argv: list[str] | None = None) -> int:
         if not ep:
             print(f"Unknown endpoint {args.alias!r}; run `clync-share list`.", file=sys.stderr)
             return 1
+        ctx = (args.context or "").strip()
+        if args.context_file:
+            file_ctx = Path(args.context_file).expanduser().read_text(encoding="utf-8").strip()
+            ctx = f"{ctx}\n\n{file_ctx}".strip() if ctx else file_ctx
+        payload: dict[str, Any] = {"question": args.question, "limit": args.limit}
+        if ctx:
+            payload["context"] = ctx
         res = invoke_share_lambda(
             ep["arn"],
             "ask",
-            {"question": args.question, "limit": args.limit},
+            payload,
             profile=ep.get("profile"),
             region=ep.get("region"),
         )

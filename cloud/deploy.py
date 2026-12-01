@@ -1416,6 +1416,45 @@ def _ensure_function_url(lam, fn_name: str) -> str:
     return url
 
 
+SLACK_BOT_CRYPTO_REQUIREMENT = "cryptography==44.0.2"
+
+
+def _build_slack_bot_zip() -> bytes:
+    """Slack bot Lambda zip: slack_bot.py plus cryptography for GitHub App RS256 JWT signing."""
+    with tempfile.TemporaryDirectory() as tmp:
+        pkg = Path(tmp)
+        subprocess.run(
+            [
+                "uv", "pip", "install", "--target", str(pkg),
+                "--python-platform", "aarch64-manylinux2014", "--python-version", "3.12",
+                SLACK_BOT_CRYPTO_REQUIREMENT,
+            ],
+            check=True,
+        )
+        shutil.copy2(HERE / "slack_bot.py", pkg / "slack_bot.py")
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for path in sorted(pkg.rglob("*")):
+                if path.is_file() and "__pycache__" not in path.parts and path.name != ".lock":
+                    zf.write(path, arcname=path.relative_to(pkg).as_posix())
+        return buf.getvalue()
+
+
+GITHUB_KEY_S3_KEY = "secrets/github-app-key.pem"
+
+
+def _store_github_key_s3(s3, bucket: str, pem_text: str) -> tuple[str, str]:
+    """Store the owner's GitHub App private key PEM in their private S3 bucket (SSE-AES256)."""
+    s3.put_object(
+        Bucket=bucket,
+        Key=GITHUB_KEY_S3_KEY,
+        Body=pem_text.encode("utf-8"),
+        ContentType="application/x-pem-file",
+        ServerSideEncryption="AES256",
+    )
+    return f"s3://{bucket}/{GITHUB_KEY_S3_KEY}", f"arn:aws:s3:::{bucket}/{GITHUB_KEY_S3_KEY}"
+
+
 def cmd_deploy_slack(args: argparse.Namespace) -> int:
     """Deploy the owner's Slack Twin Mind webhook Lambda and wire ask-only access into their share Lambda."""
     import slack_bot
@@ -1438,31 +1477,12 @@ def cmd_deploy_slack(args: argparse.Namespace) -> int:
     iam = session.client("iam")
     lam = session.client("lambda")
     logs = session.client("logs")
+    s3 = session.client("s3")
 
     slack_fn = _slack_fn_name(owner)
     slack_role_name = f"{slack_fn}-role"
     slack_fn_arn = f"arn:aws:lambda:{region}:{account_id}:function:{slack_fn}"
     slack_role_prefix = _slack_role_prefix(account_id, owner)
-
-    role_arn, _ = _ensure_iam_role(
-        iam,
-        slack_role_name,
-        LAMBDA_ASSUME_POLICY,
-        {
-            "clync-slack-invoke": {
-                "Version": "2012-10-17",
-                "Statement": [
-                    {
-                        "Effect": IAM_EFFECT_ALLOW,
-                        "Action": ACTION_LAMBDA_INVOKE,
-                        "Resource": [state["lambda_arn"], slack_fn_arn],
-                    }
-                ],
-            }
-        },
-        ["arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"],
-        _tags_kv(extra_tags, owner),
-    )
 
     existing_env: dict[str, str] = {}
     try:
@@ -1470,6 +1490,56 @@ def cmd_deploy_slack(args: argparse.Namespace) -> int:
     except ClientError as exc:
         if exc.response["Error"]["Code"] != "ResourceNotFoundException":
             raise
+
+    gh_app_id = (getattr(args, "github_app_id", "") or existing_env.get("CLYNC_GITHUB_APP_ID", "")).strip()
+    gh_allowed = (
+        getattr(args, "github_allowed_owners", "") or existing_env.get("CLYNC_GITHUB_ALLOWED_OWNERS", "")
+    ).strip()
+    gh_key_s3_uri = existing_env.get("CLYNC_GITHUB_PRIVATE_KEY_S3_URI", "").strip()
+    gh_key_obj_arn = ""
+    if gh_key_s3_uri.startswith("s3://"):
+        bkt, _, k = gh_key_s3_uri[5:].partition("/")
+        if bkt and k:
+            gh_key_obj_arn = f"arn:aws:s3:::{bkt}/{k}"
+    gh_key_file = (getattr(args, "github_private_key_file", "") or "").strip()
+    if gh_key_file:
+        bucket = state.get("staging_bucket") or ""
+        if not bucket:
+            raise SystemExit(f"owner {owner!r} is missing 'staging_bucket' in {_state_path(owner)}")
+        pem_text = Path(gh_key_file).expanduser().read_text(encoding="utf-8").strip()
+        gh_key_s3_uri, gh_key_obj_arn = _store_github_key_s3(s3, bucket, pem_text)
+
+    role_policies: dict[str, dict[str, Any]] = {
+        "clync-slack-invoke": {
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Effect": IAM_EFFECT_ALLOW,
+                    "Action": ACTION_LAMBDA_INVOKE,
+                    "Resource": [state["lambda_arn"], slack_fn_arn],
+                }
+            ],
+        }
+    }
+    if gh_key_obj_arn:
+        role_policies["clync-slack-github-key"] = {
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Effect": IAM_EFFECT_ALLOW,
+                    "Action": ["s3:GetObject"],
+                    "Resource": gh_key_obj_arn,
+                }
+            ],
+        }
+    role_arn, _ = _ensure_iam_role(
+        iam,
+        slack_role_name,
+        LAMBDA_ASSUME_POLICY,
+        role_policies,
+        ["arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"],
+        _tags_kv(extra_tags, owner),
+    )
 
     signing_secret = (
         (os.environ.get(args.signing_secret_env, "") if args.signing_secret_env else "")
@@ -1502,9 +1572,7 @@ def cmd_deploy_slack(args: argparse.Namespace) -> int:
     allow_dm = not args.disable_dm
 
     _ensure_log_group(logs, f"/aws/lambda/{slack_fn}", extra_tags, owner, None)
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.write(HERE / "slack_bot.py", arcname="slack_bot.py")
+    zip_bytes = _build_slack_bot_zip()
 
     env_vars = {
         "CLYNC_OWNER": owner,
@@ -1516,10 +1584,16 @@ def cmd_deploy_slack(args: argparse.Namespace) -> int:
         "CLYNC_SLACK_ALLOWED_CHANNELS": ",".join(channels),
         "CLYNC_SLACK_ALLOW_DM": "true" if allow_dm else "false",
     }
+    if gh_app_id:
+        env_vars["CLYNC_GITHUB_APP_ID"] = gh_app_id
+    if gh_key_s3_uri:
+        env_vars["CLYNC_GITHUB_PRIVATE_KEY_S3_URI"] = gh_key_s3_uri
+    if gh_allowed:
+        env_vars["CLYNC_GITHUB_ALLOWED_OWNERS"] = gh_allowed
     cfg = _ensure_lambda(
         lam,
         slack_fn,
-        code={"ZipFile": buf.getvalue()},
+        code={"ZipFile": zip_bytes},
         config={
             "Runtime": "python3.12",
             "Handler": "slack_bot.lambda_handler",
@@ -1857,6 +1931,14 @@ def format_trace(result: dict[str, Any]) -> str:
     lines.append("Answer:")
     for al in (rec.get("answer") or "").strip().splitlines():
         lines.append(f"  {al}")
+
+    tool_calls = rec.get("tool_calls") or []
+    if tool_calls:
+        lines.extend(["", f"Tool calls ({len(tool_calls)}):"])
+        for tc in tool_calls:
+            lines.append(
+                f"  r{tc.get('round', '?')} {tc.get('tool', '?')}({json.dumps(tc.get('input') or {}, ensure_ascii=False)}) -> {tc.get('returned', 0)} item(s)"
+            )
 
     slots = rec.get("retrieved_slots") or []
     if slots:
@@ -3939,6 +4021,9 @@ def main(argv: list[str] | None = None) -> int:
     p_slack.add_argument("--channel", action="append", default=[], help="restrict bot to these Slack channel IDs (repeatable; omit for any joined channel)")
     p_slack.add_argument("--all-channels", action="store_true", help="allow mentions in any channel the bot is invited to")
     p_slack.add_argument("--disable-dm", action="store_true", help="disallow direct messages to this bot")
+    p_slack.add_argument("--github-app-id", default="", help="read-only GitHub App ID for opening private GitHub links")
+    p_slack.add_argument("--github-private-key-file", default="", help="path to GitHub App PEM private key (stored in owner private S3 bucket)")
+    p_slack.add_argument("--github-allowed-owners", default="", help="comma-separated GitHub org/user owners allowed to use the App token")
 
     p_manifest = sub.add_parser("slack-manifest", help="print a Slack App Manifest JSON for an owner's bot")
     p_manifest.add_argument("--display-name", required=True, help="owner's Slack display name (e.g. Alice)")

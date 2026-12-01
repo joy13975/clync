@@ -31,8 +31,10 @@ its parent is `<repo>`. Do not run sync/index/setup to answer a query.
 | `search_transcripts` | `clync search "<question>" --sender user --per-unit 5` |
 | `get_conversation` | `clync read '<unit-id>' --from-idx <lo> --to-idx <hi> --sender user` |
 | `search_history` | `clync dream recall "<question>" --evidence` |
-| `ask_<alias>` (connected share) | `clync ask <alias> "<question>"` |
+| `ask_<alias>` (connected share) | `clync ask <alias> "<question>" [--context "..."]` |
 | `resolve_citation` (owner share) | `clync resolve-citation <handle>` |
+
+Before calling `ask_<alias>` when the user points at something external — a GitHub PR/issue/commit ("this PR", a URL), local branch changes, a file, or a Slack thread — gather the relevant metadata, diff excerpt, or thread text first using your available local tools (`gh pr view` / `gh pr diff`, `git diff`, file read, Slack MCP) and pass it in `context`. The remote share Lambda only searches `<owner>`'s history and cannot read your workspace or private URLs directly.
 
 An `ask_<alias>` answer is that person's call, inferred from their past decisions: it gives
 the call, the reasons, the past decisions it rests on, and a one-line basis. Present it as

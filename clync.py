@@ -2347,8 +2347,15 @@ def cmd_ask(args) -> int:
     if not ep:
         print(f"Unknown clync-share endpoint {args.alias!r}; run `clync shares`.", file=sys.stderr)
         return 1
+    ctx = (args.context or "").strip()
+    if args.context_file:
+        file_ctx = Path(args.context_file).expanduser().read_text(encoding="utf-8").strip()
+        ctx = f"{ctx}\n\n{file_ctx}".strip() if ctx else file_ctx
+    payload = {"question": args.question, "limit": args.limit}
+    if ctx:
+        payload["context"] = ctx
     res = sc.invoke_share_lambda(
-        ep["arn"], "ask", {"question": args.question, "limit": args.limit},
+        ep["arn"], "ask", payload,
         profile=ep.get("profile"), region=ep.get("region"))
     print(sc._format_ask_response(ep.get("owner", args.alias), res))
     return 0
@@ -2698,6 +2705,8 @@ def main() -> int:
     sp = sub.add_parser("ask", help="ask a connected clync-share endpoint")
     sp.add_argument("alias")
     sp.add_argument("question")
+    sp.add_argument("--context", default="", help="optional PR/diff/thread context to evaluate")
+    sp.add_argument("--context-file", default="", help="optional file whose contents are attached as context")
     sp.add_argument("--limit", type=int, default=8)
     sp.set_defaults(func=cmd_ask)
 

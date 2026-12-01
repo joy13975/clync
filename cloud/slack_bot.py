@@ -26,14 +26,30 @@ from botocore.awsrequest import AWSRequest
 from botocore.config import Config
 
 SLACK_API_BASE = "https://slack.com/api"
+GITHUB_API_BASE = "https://api.github.com"
 SLACK_SIG_MAX_SKEW_SECS = 300
 ASK_FORMAT_SLACK = "slack"
 ASK_READ_TIMEOUT_SECS = 120
 ACK_REACTION = "eyes"
+SUPPRESS_REACTION = "+1"
+ACTION_SUPPRESS = "suppress"
 ASYNC_EVENT_KEY = "_async_slack_event"
 SLACK_MAX_MSG_CHARS = 3900
 DM_CONTEXT_WINDOW_SECS = 7200
 DM_CONTEXT_LIMIT = 12
+MAX_LINKED_ITEMS = 3
+LINK_MAX_CHARS = 9000
+LINK_STATUS_OK = "ok"
+LINK_STATUS_INACCESSIBLE = "inaccessible"
+LINK_STATUS_ERROR = "error"
+SLACK_PERMALINK_RE = re.compile(
+    r"https?://[a-z0-9._-]+\.slack\.com/archives/([A-Z0-9]+)/p(\d{16})(?:\?[^\s>|]*)?",
+    re.I,
+)
+GITHUB_LINK_RE = re.compile(
+    r"https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(pull|issues|commit|blob)/([^\s>|#?]+)",
+    re.I,
+)
 IGNORED_SUBTYPES = frozenset(
     {
         "bot_message",
@@ -52,6 +68,10 @@ IGNORED_SUBTYPES = frozenset(
 )
 MENTION_RE = re.compile(r"<@([A-Z0-9]+)(?:\|[^>]+)?>")
 SLACK_LINK_RE = re.compile(r"<https?://[^>]+>")
+SUPPRESS_SENTINEL_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9_])[/!]no-?bot(?![A-Za-z0-9_-])|\[no-?bot\])",
+    re.I,
+)
 INLINE_TOKEN_RE = re.compile(r"`([^`\n]+)`|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*|_([^_\n]+)_")
 BULLET_LINE_RE = re.compile(r"^\s*(?:•|-|\*)\s+(.*)$")
 DEFAULT_LANG = "en"
@@ -84,6 +104,9 @@ I18N_MESSAGES: dict[str, dict[str, str]] = {
 
 _LAMBDA_CLIENT: Any = None
 _BOT_IDENTITY: dict[str, str] | None = None
+_GH_PEM_CACHE: bytes | None = None
+_GH_INSTALL_IDS: dict[str, int | None] = {}
+_GH_INSTALL_TOKENS: dict[int, tuple[float, str]] = {}
 
 
 def _env(name: str, default: str = "") -> str:
@@ -298,6 +321,7 @@ def _ask_share(
     thread_context: list[dict[str, str]],
     *,
     asker: dict[str, Any] | None = None,
+    linked_context: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     params: dict[str, Any] = {
         "question": question,
@@ -306,6 +330,8 @@ def _ask_share(
     }
     if asker:
         params["asker"] = asker
+    if linked_context:
+        params["linked_context"] = linked_context
     return _invoke_share("ask", params)
 
 
@@ -323,6 +349,10 @@ def _channel_allowed(channel: str, allowed_channels: set[str]) -> bool:
     return not allowed_channels or "*" in allowed_channels or channel in allowed_channels
 
 
+def _is_suppressed(text: str) -> bool:
+    return bool(SUPPRESS_SENTINEL_RE.search(SLACK_LINK_RE.sub("", text)))
+
+
 def _classify_event(
     ev: dict[str, Any],
     *,
@@ -332,7 +362,7 @@ def _classify_event(
 ) -> tuple[str, str] | None:
     """Return `(action, trigger)` or None when the Slack event should be ignored.
 
-    action: `"answer"` | `"refuse_channel"`
+    action: `"answer"` | `"suppress"` | `"refuse_channel"`
     trigger: `"dm"` | `"mention"` | `"thread_reply"`
     """
     ev_type = ev.get("type", "")
@@ -349,6 +379,7 @@ def _classify_event(
     text = (ev.get("text") or "").strip()
     if not text:
         return None
+    suppressed = _is_suppressed(text)
 
     channel_type = ev.get("channel_type") or ""
     is_dm = channel_type == "im" or channel.startswith("D")
@@ -357,19 +388,21 @@ def _classify_event(
         if is_dm:
             return None  # DMs arrive via message.im
         if not _channel_allowed(channel, allowed_channels):
-            return ("refuse_channel", "mention")
-        return ("answer", "mention")
+            return None if suppressed else ("refuse_channel", "mention")
+        return (ACTION_SUPPRESS if suppressed else "answer", "mention")
 
     # ev_type == "message"
     if is_dm:
-        return ("answer", "dm") if allow_dm else ("refuse_channel", "dm")
+        if not allow_dm:
+            return None if suppressed else ("refuse_channel", "dm")
+        return (ACTION_SUPPRESS if suppressed else "answer", "dm")
     if not _channel_allowed(channel, allowed_channels):
         return None
     # Mentioned messages in channels are handled by app_mention to prevent duplicate replies.
     if bot_user_id and bot_user_id in MENTION_RE.findall(text):
         return None
     if ev.get("thread_ts"):
-        return ("answer", "thread_reply")
+        return (ACTION_SUPPRESS if suppressed else "answer", "thread_reply")
     return None
 
 
@@ -497,9 +530,362 @@ def _lookup_channel_info(channel_id: str, *, is_dm: bool) -> dict[str, str]:
     return out
 
 
-def _react(method: str, channel: str, ts: str) -> None:
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _load_github_pem() -> bytes | None:
+    global _GH_PEM_CACHE
+    if _GH_PEM_CACHE is not None:
+        return _GH_PEM_CACHE or None
+    inline = _env("CLYNC_GITHUB_PRIVATE_KEY_PEM")
+    if inline:
+        _GH_PEM_CACHE = inline.replace("\\n", "\n").encode("utf-8")
+        return _GH_PEM_CACHE
+    s3_uri = _env("CLYNC_GITHUB_PRIVATE_KEY_S3_URI")
+    if s3_uri.startswith("s3://"):
+        bucket, _, key = s3_uri[5:].partition("/")
+        if bucket and key:
+            s3 = boto3.client("s3", region_name=_env("AWS_REGION") or None)
+            _GH_PEM_CACHE = s3.get_object(Bucket=bucket, Key=key)["Body"].read()
+            return _GH_PEM_CACHE or None
+    _GH_PEM_CACHE = b""
+    return None
+
+
+def _build_github_app_jwt(app_id: str, pem_bytes: bytes) -> str:
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding
+
+    now = int(time.time())
+    header = _b64url(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode("utf-8"))
+    payload = _b64url(
+        json.dumps({"iat": now - 60, "exp": now + 540, "iss": app_id}, separators=(",", ":")).encode("utf-8")
+    )
+    signing_input = f"{header}.{payload}".encode("ascii")
+    private_key = serialization.load_pem_private_key(pem_bytes, password=None)
+    sig = private_key.sign(signing_input, padding.PKCS1v15(), hashes.SHA256())
+    return f"{header}.{payload}.{_b64url(sig)}"
+
+
+def _github_request(method: str, path: str, *, token: str | None = None) -> Any:
+    url = f"{GITHUB_API_BASE}{path}"
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "clync-share-slack-bot",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    data = b"{}" if method == "POST" else None
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _github_allowed_owners() -> set[str]:
+    return {o.strip().lower() for o in _env("CLYNC_GITHUB_ALLOWED_OWNERS").split(",") if o.strip()}
+
+
+def _github_installation_token(owner: str) -> str | None:
+    allowed = _github_allowed_owners()
+    if allowed and owner.lower() not in allowed:
+        return None
+    app_id = _env("CLYNC_GITHUB_APP_ID")
+    pem = _load_github_pem()
+    if not app_id or not pem:
+        return None
+    owner_key = owner.lower()
+    install_id = _GH_INSTALL_IDS.get(owner_key)
+    jwt_tok: str | None = None
+    if owner_key not in _GH_INSTALL_IDS:
+        jwt_tok = _build_github_app_jwt(app_id, pem)
+        for path in (f"/orgs/{owner}/installation", f"/users/{owner}/installation"):
+            try:
+                info = _github_request("GET", path, token=jwt_tok)
+                install_id = int(info["id"])
+                break
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    continue
+                raise
+        _GH_INSTALL_IDS[owner_key] = install_id
+    if not install_id:
+        return None
+    cached = _GH_INSTALL_TOKENS.get(install_id)
+    if cached and cached[0] > time.monotonic() + 120:
+        return cached[1]
+    jwt_tok = jwt_tok or _build_github_app_jwt(app_id, pem)
+    tok_resp = _github_request("POST", f"/app/installations/{install_id}/access_tokens", token=jwt_tok)
+    tok = str(tok_resp.get("token") or "")
+    if tok:
+        # GitHub installation tokens live 60 minutes; refresh after 50 minutes.
+        _GH_INSTALL_TOKENS[install_id] = (time.monotonic() + 3000.0, tok)
+    return tok or None
+
+
+def _extract_links(text: str) -> list[dict[str, str]]:
+    """Extract up to MAX_LINKED_ITEMS unique Slack or GitHub links from a Slack message."""
+    found: list[tuple[int, dict[str, str]]] = []
+    seen: set[str] = set()
+    for m in SLACK_PERMALINK_RE.finditer(text or ""):
+        raw_url = m.group(0)
+        ch, digits = m.group(1), m.group(2)
+        ts = f"{digits[:10]}.{digits[10:]}"
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(raw_url).query)
+        thread_ts = (q.get("thread_ts") or [""])[0]
+        dedupe = f"slack:{ch}:{thread_ts or ts}"
+        if dedupe in seen:
+            continue
+        seen.add(dedupe)
+        found.append((m.start(), {"kind": "slack", "channel": ch, "ts": ts, "thread_ts": thread_ts, "url": raw_url}))
+    for m in GITHUB_LINK_RE.finditer(text or ""):
+        raw_url = m.group(0).rstrip(".,;)")
+        owner, repo, subkind, rest = m.group(1), m.group(2), m.group(3).lower(), m.group(4).rstrip(".,;)")
+        dedupe = f"gh:{owner.lower()}/{repo.lower()}/{subkind}/{rest}"
+        if dedupe in seen:
+            continue
+        seen.add(dedupe)
+        found.append(
+            (m.start(), {"kind": "github", "owner": owner, "repo": repo, "subkind": subkind, "rest": rest, "url": raw_url})
+        )
+    found.sort(key=lambda item: item[0])
+    return [item[1] for item in found[:MAX_LINKED_ITEMS]]
+
+
+def _user_in_channel(channel: str, user_id: str) -> bool:
+    cursor = ""
+    for _ in range(5):
+        params: dict[str, Any] = {"channel": channel, "limit": 200}
+        if cursor:
+            params["cursor"] = cursor
+        res = _slack_get("conversations.members", params)
+        if user_id in (res.get("members") or []):
+            return True
+        cursor = str((res.get("response_metadata") or {}).get("next_cursor") or "")
+        if not cursor:
+            return False
+    return False
+
+
+def _fetch_slack_link(
+    link: dict[str, str],
+    *,
+    source_channel: str,
+    asker_user_id: str,
+    trigger: str,
+) -> dict[str, str]:
+    ch = link["channel"]
+    ts = link["ts"]
+    thread_ts = link["thread_ts"]
+    url = link["url"]
     try:
-        _slack_api(method, {"channel": channel, "timestamp": ts, "name": ACK_REACTION})
+        info = _slack_get("conversations.info", {"channel": ch}).get("channel") or {}
+    except (RuntimeError, urllib.error.URLError) as exc:
+        return {
+            "kind": "slack",
+            "url": url,
+            "title": f"Slack {ch}",
+            "status": LINK_STATUS_INACCESSIBLE,
+            "content": f"Cannot read linked Slack channel {ch} (bot may not be a member or lacks channel scope: {exc}).",
+        }
+    ch_name = f"#{info.get('name')}" if info.get("name") else ch
+    is_private = bool(info.get("is_private") or info.get("is_im") or info.get("is_mpim"))
+    is_member = bool(info.get("is_member"))
+    if not is_member and ch != source_channel:
+        return {
+            "kind": "slack",
+            "url": url,
+            "title": f"Slack {ch_name}",
+            "status": LINK_STATUS_INACCESSIBLE,
+            "content": f"Bot is not a member of {ch_name}, so it cannot open this Slack link.",
+        }
+    if is_private and ch != source_channel:
+        if trigger != "dm" or not _user_in_channel(ch, asker_user_id):
+            return {
+                "kind": "slack",
+                "url": url,
+                "title": f"Slack {ch_name}",
+                "status": LINK_STATUS_INACCESSIBLE,
+                "content": f"Linked message is in private channel {ch_name}; cannot cross-post its contents here.",
+            }
+    try:
+        target_ts = thread_ts or ts
+        msgs = (_slack_get("conversations.replies", {"channel": ch, "ts": target_ts, "limit": 20}).get("messages") or [])
+        if not msgs:
+            msgs = (
+                _slack_get("conversations.history", {"channel": ch, "latest": ts, "inclusive": "true", "limit": 1}).get(
+                    "messages"
+                )
+                or []
+            )
+    except (RuntimeError, urllib.error.URLError) as exc:
+        return {
+            "kind": "slack",
+            "url": url,
+            "title": f"Slack {ch_name}",
+            "status": LINK_STATUS_ERROR,
+            "content": f"Failed to read linked Slack thread in {ch_name}: {exc}",
+        }
+    names: dict[str, str] = {}
+    lines: list[str] = []
+    for msg in msgs[:20]:
+        uid = str(msg.get("user") or "")
+        if uid and uid not in names:
+            names[uid] = _lookup_user_info(uid)["name"] or uid
+        who = names.get(uid) or str(msg.get("username") or "user")
+        body = (msg.get("text") or "").strip()[:1000]
+        if body:
+            mark = " <-- linked" if msg.get("ts") == ts else ""
+            lines.append(f"- {who}{mark}: {body}")
+    return {
+        "kind": "slack",
+        "url": url,
+        "title": f"Slack {ch_name}",
+        "status": LINK_STATUS_OK,
+        "content": "\n".join(lines)[:LINK_MAX_CHARS] or "(no readable messages)",
+    }
+
+
+def _fetch_github_link(link: dict[str, str]) -> dict[str, str]:
+    owner, repo, subkind, rest, url = link["owner"], link["repo"], link["subkind"], link["rest"], link["url"]
+    label = f"{owner}/{repo} {subkind} {rest}"
+    try:
+        token = _github_installation_token(owner)
+    except Exception as exc:
+        return {
+            "kind": "github",
+            "url": url,
+            "title": label,
+            "status": LINK_STATUS_ERROR,
+            "content": f"GitHub App authentication failed for {owner}: {exc}",
+        }
+
+    try:
+        if subkind == "pull":
+            num = rest.split("/", 1)[0]
+            pr = _github_request("GET", f"/repos/{owner}/{repo}/pulls/{num}", token=token)
+            files = _github_request("GET", f"/repos/{owner}/{repo}/pulls/{num}/files?per_page=25", token=token)
+            comments = _github_request("GET", f"/repos/{owner}/{repo}/issues/{num}/comments?per_page=15", token=token)
+            parts = [
+                f"PR #{num}: {pr.get('title', '')}",
+                f"State: {pr.get('state', '')} | Author: {(pr.get('user') or {}).get('login', '')} | "
+                f"Base: {(pr.get('base') or {}).get('ref', '')} <- {(pr.get('head') or {}).get('ref', '')}",
+            ]
+            if pr.get("body"):
+                parts.append(f"Description:\n{str(pr['body'])[:2500]}")
+            file_lines: list[str] = []
+            patch_budget = 4500
+            for f in files[:25]:
+                fname = f.get("filename", "")
+                file_lines.append(f"- {fname} ({f.get('status', '')} +{f.get('additions', 0)}/-{f.get('deletions', 0)})")
+                patch = str(f.get("patch") or "")
+                if patch and patch_budget > 0:
+                    excerpt = patch[: min(1200, patch_budget)]
+                    file_lines.append(excerpt)
+                    patch_budget -= len(excerpt)
+            if file_lines:
+                parts.append("Changed files & diff excerpts:\n" + "\n".join(file_lines))
+            if comments:
+                c_lines = [
+                    f"- {(c.get('user') or {}).get('login', '')}: {str(c.get('body') or '').strip()[:500]}"
+                    for c in comments[-8:]
+                ]
+                parts.append("Recent comments:\n" + "\n".join(c_lines))
+            return {"kind": "github", "url": url, "title": f"{owner}/{repo}#{num}", "status": LINK_STATUS_OK, "content": "\n\n".join(parts)[:LINK_MAX_CHARS]}
+
+        if subkind == "issues":
+            num = rest.split("/", 1)[0]
+            issue = _github_request("GET", f"/repos/{owner}/{repo}/issues/{num}", token=token)
+            comments = _github_request("GET", f"/repos/{owner}/{repo}/issues/{num}/comments?per_page=15", token=token)
+            parts = [
+                f"Issue #{num}: {issue.get('title', '')}",
+                f"State: {issue.get('state', '')} | Author: {(issue.get('user') or {}).get('login', '')}",
+            ]
+            if issue.get("body"):
+                parts.append(f"Body:\n{str(issue['body'])[:3500]}")
+            if comments:
+                c_lines = [
+                    f"- {(c.get('user') or {}).get('login', '')}: {str(c.get('body') or '').strip()[:600]}"
+                    for c in comments[-10:]
+                ]
+                parts.append("Comments:\n" + "\n".join(c_lines))
+            return {"kind": "github", "url": url, "title": f"{owner}/{repo}#{num}", "status": LINK_STATUS_OK, "content": "\n\n".join(parts)[:LINK_MAX_CHARS]}
+
+        if subkind == "commit":
+            sha = rest.split("/", 1)[0]
+            commit = _github_request("GET", f"/repos/{owner}/{repo}/commits/{sha}", token=token)
+            msg = ((commit.get("commit") or {}).get("message") or "").strip()
+            parts = [f"Commit {sha[:12]}: {msg[:1500]}"]
+            patch_budget = 5500
+            for f in (commit.get("files") or [])[:20]:
+                parts.append(f"- {f.get('filename', '')} (+{f.get('additions', 0)}/-{f.get('deletions', 0)})")
+                patch = str(f.get("patch") or "")
+                if patch and patch_budget > 0:
+                    excerpt = patch[: min(1200, patch_budget)]
+                    parts.append(excerpt)
+                    patch_budget -= len(excerpt)
+            return {"kind": "github", "url": url, "title": f"{owner}/{repo}@{sha[:10]}", "status": LINK_STATUS_OK, "content": "\n\n".join(parts)[:LINK_MAX_CHARS]}
+
+        if subkind == "blob" and "/" in rest:
+            ref, fpath = rest.split("/", 1)
+            encoded = urllib.parse.quote(fpath, safe="/")
+            blob = _github_request("GET", f"/repos/{owner}/{repo}/contents/{encoded}?ref={urllib.parse.quote(ref, safe='')}", token=token)
+            if isinstance(blob, dict) and blob.get("encoding") == "base64" and blob.get("content"):
+                text = base64.b64decode(blob["content"]).decode("utf-8", "replace")
+                return {
+                    "kind": "github",
+                    "url": url,
+                    "title": f"{owner}/{repo}:{fpath}@{ref}",
+                    "status": LINK_STATUS_OK,
+                    "content": text[:LINK_MAX_CHARS],
+                }
+        return {"kind": "github", "url": url, "title": label, "status": LINK_STATUS_INACCESSIBLE, "content": f"Unsupported GitHub link format: {url}"}
+    except urllib.error.HTTPError as exc:
+        reason = "not found or no read access" if exc.code in (401, 403, 404) else f"HTTP {exc.code}"
+        return {
+            "kind": "github",
+            "url": url,
+            "title": label,
+            "status": LINK_STATUS_INACCESSIBLE if exc.code in (401, 403, 404) else LINK_STATUS_ERROR,
+            "content": f"Could not open GitHub link {owner}/{repo} ({reason}).",
+        }
+    except (urllib.error.URLError, ValueError) as exc:
+        return {"kind": "github", "url": url, "title": label, "status": LINK_STATUS_ERROR, "content": f"Failed to fetch GitHub link: {exc}"}
+
+
+def _collect_linked_context(
+    raw_text: str,
+    *,
+    source_channel: str,
+    asker_user_id: str,
+    trigger: str,
+    thread_context: list[dict[str, str]] | None = None,
+) -> list[dict[str, str]]:
+    links = _extract_links(raw_text)
+    if not links and thread_context:
+        # Follow-ups like "try again" or "what about that PR?" inherit links from recent teammate turns.
+        recent_teammate = [t["text"] for t in reversed(thread_context) if t.get("speaker") == "teammate"][:2]
+        for prev in recent_teammate:
+            links = _extract_links(prev)
+            if links:
+                break
+    out: list[dict[str, str]] = []
+    for link in links:
+        if link["kind"] == "slack":
+            out.append(
+                _fetch_slack_link(link, source_channel=source_channel, asker_user_id=asker_user_id, trigger=trigger)
+            )
+        elif link["kind"] == "github":
+            out.append(_fetch_github_link(link))
+    return out
+
+
+def _react(method: str, channel: str, ts: str, name: str = ACK_REACTION) -> None:
+    try:
+        _slack_api(method, {"channel": channel, "timestamp": ts, "name": name})
     except (RuntimeError, urllib.error.URLError):
         # Missing reaction scope or already added/removed must not abort answering.
         return
@@ -687,7 +1073,7 @@ def _process_async_event(job: dict[str, Any]) -> dict[str, Any]:
         )
         if trigger == "thread_reply" and not bot_participated:
             return {"status": "ignored_unjoined_thread"}
-    elif trigger == "dm":
+    elif trigger == "dm" and action != ACTION_SUPPRESS:
         thread_context = _read_dm_context(
             channel,
             ts,
@@ -695,6 +1081,10 @@ def _process_async_event(job: dict[str, Any]) -> dict[str, Any]:
             bot_id=bot_id,
             owner=owner_label,
         )
+
+    if action == ACTION_SUPPRESS:
+        _react("reactions.add", channel, ts, SUPPRESS_REACTION)
+        return {"status": "suppressed", "channel": channel}
 
     question = _strip_bot_mention(raw_text, bot_user_id)
     if not question:
@@ -731,7 +1121,14 @@ def _process_async_event(job: dict[str, Any]) -> dict[str, Any]:
         if placeholder_ts:
             asker["reply_ts"] = placeholder_ts
 
-        result = _ask_share(question, thread_context, asker=asker)
+        linked_context = _collect_linked_context(
+            raw_text,
+            source_channel=channel,
+            asker_user_id=user,
+            trigger=trigger,
+            thread_context=thread_context,
+        )
+        result = _ask_share(question, thread_context, asker=asker, linked_context=linked_context)
         answer = (result.get("answer") or "").strip()
         if not answer:
             answer = _msg("empty", lang, owner_label)

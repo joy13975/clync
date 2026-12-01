@@ -143,10 +143,15 @@ def test_register_share_tools_relays_ask_and_gates_owner_tools(tmp_path, monkeyp
         },
     )
     assert names == ["ask_alice"]
-    out = asyncio.run(ask_only.call_tool("ask_alice", {"question": "What caching rule was picked?"}))
+    out = asyncio.run(
+        ask_only.call_tool(
+            "ask_alice",
+            {"question": "What caching rule was picked?", "context": "PR #42 diff: adds Redis TTL."},
+        )
+    )
     rendered = "".join(c.text for c in out[0] if hasattr(c, "text")) if isinstance(out, tuple) else "".join(c.text for c in out if hasattr(c, "text"))
     assert "clync-alice-deadbeef0001" in rendered
-    assert seen_questions == ["What caching rule was picked?"]
+    assert seen_questions == ["What caching rule was picked?", "PR #42 diff: adds Redis TTL."]
 
 
 def test_tamper_alert_ignores_expected_decrypt_and_flags_unauthorized_events(monkeypatch):
@@ -535,6 +540,59 @@ def test_store_roundtrip_ingest_search_read_through_proxy_ops(owner_schema, monk
     assert store.get_citation(con, handle="nope") is None
 
 
+def test_store_search_since_and_recent_chunks_order_newest_first(owner_schema, monkeypatch):
+    con = owner_schema
+
+    def vec(hot: int) -> str:
+        return "[" + ",".join("1" if k == hot else "0" for k in range(DIM_D)) + "]"
+
+    recs = [
+        {"t": "unit", "unit_id": "u-old", "source_hmac": "src", "kind_hmac": "k", "meta_ct": "m-old",
+         "updated_at": "2026-10-01T00:00:00+00:00"},
+        {"t": "unit", "unit_id": "u-mid", "source_hmac": "src", "kind_hmac": "k", "meta_ct": "m-mid",
+         "updated_at": "2026-11-25T00:00:00+00:00"},
+        {"t": "unit", "unit_id": "u-new", "source_hmac": "src", "kind_hmac": "k", "meta_ct": "m-new",
+         "updated_at": "2026-11-30T12:00:00+00:00"},
+        {"t": "unit", "unit_id": "u-dream", "source_hmac": "dream-src", "kind_hmac": "k", "meta_ct": "m-dream",
+         "updated_at": "2026-12-01T00:00:00+00:00"},
+        {"t": "chunk", "chunk_id": "c-old", "unit_id": "u-old", "source_hmac": "src", "sender_hmac": "owner",
+         "msg_idx": 0, "chunk_idx": 0, "updated_at": "2026-10-01T00:00:00+00:00", "payload_ct": "old-ct",
+         "dense": vec(0), "sparse": "{1:1}/" + str(DIM_S)},
+        {"t": "chunk", "chunk_id": "c-mid", "unit_id": "u-mid", "source_hmac": "src", "sender_hmac": "owner",
+         "msg_idx": 0, "chunk_idx": 0, "updated_at": "2026-11-25T00:00:00+00:00", "payload_ct": "mid-ct",
+         "dense": vec(0), "sparse": "{1:1}/" + str(DIM_S)},
+        {"t": "chunk", "chunk_id": "c-new-1", "unit_id": "u-new", "source_hmac": "src", "sender_hmac": "owner",
+         "msg_idx": 1, "chunk_idx": 0, "updated_at": "2026-11-30T12:00:00+00:00", "payload_ct": "new-1-ct",
+         "dense": vec(0), "sparse": "{1:1}/" + str(DIM_S)},
+        {"t": "chunk", "chunk_id": "c-new-2", "unit_id": "u-new", "source_hmac": "src", "sender_hmac": "owner",
+         "msg_idx": 4, "chunk_idx": 0, "updated_at": "2026-11-30T12:00:00+00:00", "payload_ct": "new-2-ct",
+         "dense": vec(0), "sparse": "{1:1}/" + str(DIM_S)},
+        {"t": "chunk", "chunk_id": "c-dream", "unit_id": "u-dream", "source_hmac": "dream-src", "sender_hmac": "dream",
+         "msg_idx": 0, "chunk_idx": 0, "updated_at": "2026-12-01T00:00:00+00:00", "payload_ct": "dream-ct",
+         "dense": vec(0), "sparse": "{1:1}/" + str(DIM_S)},
+    ]
+    monkeypatch.setattr(dbproxy, "_download_ndjson_gz", lambda url: [json.dumps(r) for r in recs])
+    dbproxy.resolve_op("ingest")(
+        con, urls=["https://staged.example/batch"], dense_dim=DIM_D, sparse_dim=DIM_S, ensure_hnsw=False, drop_hnsw=False
+    )
+
+    since_rows = store.search(con, **_search_args(since="2026-11-20T00:00:00+00:00"))
+    assert {r["chunk_id"] for r in since_rows} == {"c-mid", "c-new-1"} or {r["unit_id"] for r in since_rows} == {"u-mid", "u-new"}
+    assert "u-old" not in {r["unit_id"] for r in since_rows}
+
+    recent = dbproxy.resolve_op("recent_chunks")(
+        con,
+        source_hmac="dream-src",
+        exclude_source=True,
+        sender_hmacs=["owner"],
+        since="2026-11-20T00:00:00+00:00",
+        limit=10,
+        per_unit=1,
+    )
+    assert [r["chunk_id"] for r in recent] == ["c-new-2", "c-mid"]
+    assert [r["date"] for r in recent] == ["2026-11-30", "2026-11-25"]
+
+
 def test_deleting_a_unit_through_the_proxy_removes_its_chunks_and_messages_from_search(owner_schema, monkeypatch):
     con = owner_schema
     other_unit = [
@@ -616,7 +674,7 @@ def test_slack_bridge_role_may_only_call_ask_and_slack_format_strips_slots_while
         res, ops = _calls_as(monkeypatch, handler, user_id="AROASLACK:bot", arn=SLACK_BRIDGE_ARN, action=forbidden)
         assert res.get(handler.ERROR_KEY) and ops == []
 
-    captured: dict = {}
+    converse_calls: list[dict] = []
     db_calls: list[tuple[str, dict]] = []
 
     def fake_db(op, **args):
@@ -627,8 +685,22 @@ def test_slack_bridge_role_may_only_call_ask_and_slack_format_strips_slots_while
 
     class _FakeAWS:
         def converse(self, **kwargs):
-            captured.update(kwargs)
-            return {"output": {"message": {"content": [{"text": "**Ship it.**\n\n• Keep it simple [S1]"}]}}}
+            converse_calls.append(kwargs)
+            if len(converse_calls) == 1:
+                return {
+                    "stopReason": "tool_use",
+                    "output": {
+                        "message": {
+                            "content": [
+                                {"toolUse": {"toolUseId": "t1", "name": handler.TOOL_SEARCH, "input": {"query": "EC2 serverless"}}}
+                            ]
+                        }
+                    },
+                }
+            return {
+                "stopReason": "end_turn",
+                "output": {"message": {"content": [{"text": "**Ship it.**\n\n• Keep it simple [S1]"}]}},
+            }
 
         def get_object(self, **kwargs):
             raise handler.ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
@@ -686,15 +758,17 @@ def test_slack_bridge_role_may_only_call_ask_and_slack_format_strips_slots_while
     assert not res.get(handler.ERROR_KEY)
     assert "*Ship it.*" in res["answer"] and "**" not in res["answer"] and "[S1]" not in res["answer"]
     assert len(res["citations"]) == 1 and len(db_calls) == 1
-    prompt_text = captured["messages"][0]["content"][0]["text"]
+    prompt_text = converse_calls[0]["messages"][0]["content"][0]["text"]
     assert "Earlier we talked about idle cost." in prompt_text
-    assert "[infra-repo] Serverless deploy design" in prompt_text
     assert "Bob" in prompt_text and "#dev-chat" in prompt_text and "Service architecture discussions" in prompt_text
+    tool_result_text = converse_calls[1]["messages"][-1]["content"][0]["toolResult"]["content"][0]["text"]
+    assert "[infra-repo] Serverless deploy design" in tool_result_text
     assert len(s3_puts) == 1 and s3_puts[0]["Bucket"] == "owner-bucket"
     saved_ask = json.loads(s3_puts[0]["Body"].decode("utf-8"))
     assert saved_ask["question"] == "Should we use EC2?"
     assert saved_ask["asker"]["slack_user_name"] == "Bob"
     assert saved_ask["answer"] == res["answer"]
+    assert len(saved_ask["tool_calls"]) == 1
 
 
 def _sign_slack(secret: str, ts: int, body: str) -> dict[str, str]:
@@ -795,8 +869,24 @@ def test_slack_bot_channel_allowlist_dm_and_thread_followup(monkeypatch):
         {"type": "message", "user": "U1", "channel": "C_ALLOW", "text": "random chatter"},
         allowed_channels=allowed, allow_dm=True, bot_user_id="UBOT",
     ) is None
+    # Suppression sentinel marks mention, thread follow-up, and DM as suppress without matching URLs.
+    for ev, expected_trigger in (
+        ({"type": "message", "user": "U1", "channel": "C_ALLOW", "thread_ts": "1.0", "text": "human chat /no-bot"}, "thread_reply"),
+        ({"type": "message", "user": "U1", "channel": "C_ALLOW", "thread_ts": "1.0", "text": "!no-bot just checking with Bob"}, "thread_reply"),
+        ({"type": "message", "user": "U1", "channel": "C_ALLOW", "thread_ts": "1.0", "text": "了解です[no-bot]"}, "thread_reply"),
+        ({"type": "app_mention", "user": "U1", "channel": "C_ALLOW", "text": "<@UBOT> fyi /nobot"}, "mention"),
+        ({"type": "message", "channel_type": "im", "user": "U1", "channel": "D123", "text": "note to self /no-bot"}, "dm"),
+    ):
+        assert slack_bot._classify_event(ev, allowed_channels=allowed, allow_dm=True, bot_user_id="UBOT") == (
+            slack_bot.ACTION_SUPPRESS,
+            expected_trigger,
+        )
+    assert slack_bot._classify_event(
+        {"type": "message", "user": "U1", "channel": "C_ALLOW", "thread_ts": "1.0", "text": "see <https://example.com/no-bot>"},
+        allowed_channels=allowed, allow_dm=True, bot_user_id="UBOT",
+    ) == ("answer", "thread_reply")
 
-    # Async thread follow-up only answers when the bot participated in that thread.
+    # Async thread follow-up only answers (or reacts to suppress) when the bot participated in that thread.
     api_calls: list[tuple[str, dict]] = []
     thread_root = "1700000001.000100"
     placeholder_ts = "1700000002.000500"
@@ -819,7 +909,27 @@ def test_slack_bot_channel_allowlist_dm_and_thread_followup(monkeypatch):
             "event": {"type": "message", "user": "U2", "channel": "C_ALLOW", "ts": "1700000002.000100", "thread_ts": thread_root, "text": "ping"},
         }
     )
+    slack_bot._process_async_event(
+        {
+            "action": slack_bot.ACTION_SUPPRESS,
+            "trigger": "thread_reply",
+            "event": {"type": "message", "user": "U2", "channel": "C_ALLOW", "ts": "1700000002.000200", "thread_ts": thread_root, "text": "human chat /no-bot"},
+        }
+    )
     assert api_calls == []
+
+    # Suppressed DM leaves a thumbs-up reaction and sends no reply.
+    slack_bot._process_async_event(
+        {
+            "action": slack_bot.ACTION_SUPPRESS,
+            "trigger": "dm",
+            "event": {"type": "message", "channel_type": "im", "user": "U2", "channel": "D999", "ts": "1700000002.000300", "text": "note /no-bot"},
+        }
+    )
+    assert api_calls == [
+        ("reactions.add", {"channel": "D999", "timestamp": "1700000002.000300", "name": slack_bot.SUPPRESS_REACTION})
+    ]
+    api_calls.clear()
 
     # Now bot did participate -> posts placeholder in thread, asks with context, then updates placeholder in place.
     asked: list[tuple[str, list]] = []
@@ -965,6 +1075,347 @@ def test_ask_uses_owner_persona_for_extrapolation_when_archive_hits_empty(monkey
     assert "Short and dry." in captured["system"]
     assert "Banter" not in captured["system"]
     assert "easier to reverse" in res["answer"]
+
+
+def test_ask_tool_loop_uses_recent_activity_read_episode_noise_filter_and_cap(monkeypatch, handler):
+    import clync_cipher
+
+    cipher = clync_cipher.ClyncCipher(b"\x03" * 32)
+    monkeypatch.setattr(handler, "_assert_bedrock_logging_off", lambda: None)
+    monkeypatch.setattr(handler, "_load_persona", lambda: {})
+    recorded: list[dict] = []
+    monkeypatch.setattr(
+        handler,
+        "_record_ask",
+        lambda _caller, **kw: (recorded.append(kw), ("ask-loop", "asks/2026/12/01/ask-loop.json"))[1],
+    )
+    db_calls: list[tuple[str, dict]] = []
+
+    def fake_db(op, **args):
+        db_calls.append((op, args))
+        if op == store.recent_chunks.__name__:
+            chunks = [
+                ("c-noise-1", "u1", 1, "claude_code", "[proj-a] Session A", "user", "[proj-a] Session A | user: /take-it-away", "2026-12-01"),
+                ("c-noise-2", "u1", 2, "claude_code", "[proj-a] Session A", "user", "[proj-a] Session A | user: continue", "2026-12-01"),
+                ("c-real", "u1", 5, "claude_code", "[proj-a] Migration policy", "user",
+                 "[proj-a] Migration policy | user: Keep schema migrations out of app code and gate rollout on QA p95.", "2026-12-01"),
+            ]
+            return [
+                {
+                    "chunk_id": cid,
+                    "unit_id": uid,
+                    "msg_idx": midx,
+                    "chunk_idx": 0,
+                    "date": dt,
+                    "payload_ct": cipher.encrypt_text(
+                        json.dumps({"source": src, "unit_name": uname, "sender": snd, "lang": "en", "text": txt}),
+                        aad=f"chunks:{cid}",
+                    ),
+                }
+                for cid, uid, midx, src, uname, snd, txt, dt in chunks
+            ]
+        if op == store.messages.__name__:
+            return {
+                "rows": [
+                    {
+                        "msg_idx": 4,
+                        "payload_ct": cipher.encrypt_text(
+                            json.dumps({"sender": "assistant", "text": "Should migrations run at app startup?"}),
+                            aad="messages:u1:4",
+                        ),
+                    },
+                    {
+                        "msg_idx": 5,
+                        "payload_ct": cipher.encrypt_text(
+                            json.dumps({"sender": "user", "text": "No, keep schema migrations out of app code."}),
+                            aad="messages:u1:5",
+                        ),
+                    },
+                ],
+                "next_idx": None,
+            }
+        if op == store.answering.__name__:
+            return [[]]
+        return {}
+
+    monkeypatch.setattr(handler, "_db", fake_db)
+    monkeypatch.setattr(
+        handler,
+        "_hybrid_search",
+        lambda *_a, **_kw: [
+            {
+                "chunk_id": "c-weak",
+                "unit_id": "u2",
+                "msg_idx": 0,
+                "source": "claude_code",
+                "unit_name": "[other] Weak",
+                "sender": "user",
+                "date": "2026-11-01",
+                "dense_sim": 0.25,
+                "text": "Unrelated low similarity snippet.",
+            }
+        ],
+    )
+
+    converse_calls: list[dict] = []
+
+    class _FakeBedrock:
+        def converse(self, **kw):
+            converse_calls.append(json.loads(json.dumps(kw)))
+            turn = len(converse_calls)
+            if turn == 1:
+                return {
+                    "stopReason": "tool_use",
+                    "output": {
+                        "message": {
+                            "content": [
+                                {"toolUse": {"toolUseId": "t1", "name": handler.TOOL_RECENT, "input": {"days": 14}}},
+                                {"toolUse": {"toolUseId": "t2", "name": handler.TOOL_SEARCH, "input": {"query": "migrations"}}},
+                            ]
+                        }
+                    },
+                }
+            if turn == 2:
+                return {
+                    "stopReason": "tool_use",
+                    "output": {
+                        "message": {
+                            "content": [
+                                {"toolUse": {"toolUseId": "t3", "name": handler.TOOL_READ_EPISODE, "input": {"slot": "S1", "radius": 2}}},
+                            ]
+                        }
+                    },
+                }
+            return {
+                "stopReason": "end_turn",
+                "output": {
+                    "message": {
+                        "content": [
+                            {"text": "_Direct · Based on Alice's recent work on proj-a_\n\nIn proj-a, Alice wants schema migrations kept out of app code [S1]."}
+                        ]
+                    }
+                },
+            }
+
+    monkeypatch.setattr(handler.boto3, "client", lambda *_a, **_kw: _FakeBedrock())
+    res = handler._handle_ask(
+        cipher=cipher,
+        caller={"arn": "arn:aws:sts::111122223333:assumed-role/slack/bot", "is_slack": True},
+        params={"question": "What are Alice's recent concerns?", "format": "slack"},
+    )
+    assert len(converse_calls) == 3
+    # Turn 2 received filtered recent_activity (no /take-it-away or bare 'continue') and empty weak search_history.
+    t1_results = converse_calls[1]["messages"][-1]["content"]
+    recent_out = t1_results[0]["toolResult"]["content"][0]["text"]
+    search_out = t1_results[1]["toolResult"]["content"][0]["text"]
+    assert "[S1]" in recent_out and "Migration policy" in recent_out
+    assert "/take-it-away" not in recent_out
+    assert "c-weak" not in search_out and "Unrelated low similarity" not in search_out
+    # Turn 3 received read_episode surrounding turns.
+    ep_out = converse_calls[2]["messages"][-1]["content"][0]["toolResult"]["content"][0]["text"]
+    assert "Should migrations run at app startup?" in ep_out
+    assert "[S1]" not in res["answer"]
+    assert len(res["citations"]) == 1
+    assert recorded[0]["tool_calls"][0]["tool"] == handler.TOOL_RECENT
+    assert recorded[0]["tool_calls"][2]["tool"] == handler.TOOL_READ_EPISODE
+
+
+def test_ask_tool_loop_enforces_round_cap_and_synthesizes_final_answer(monkeypatch, handler):
+    import clync_cipher
+
+    cipher = clync_cipher.ClyncCipher(b"\x04" * 32)
+    monkeypatch.setattr(handler, "_assert_bedrock_logging_off", lambda: None)
+    monkeypatch.setattr(handler, "_load_persona", lambda: {})
+    monkeypatch.setattr(handler, "_record_ask", lambda *_a, **_kw: ("ask-cap", "asks/2026/12/01/ask-cap.json"))
+    monkeypatch.setattr(handler, "_db", lambda op, **kw: {} if op == store.insert_citations.__name__ else [])
+    monkeypatch.setattr(handler, "_answering", lambda *_a, **_kw: {})
+    monkeypatch.setattr(
+        handler,
+        "_hybrid_search",
+        lambda *_a, **_kw: [
+            {
+                "chunk_id": "c1",
+                "unit_id": "u1",
+                "msg_idx": 0,
+                "source": "claude_code",
+                "unit_name": "[repo] Caching",
+                "sender": "user",
+                "date": "2026-11-30",
+                "dense_sim": 0.85,
+                "text": "Prefer simple TTL cache.",
+            }
+        ],
+    )
+
+    calls = 0
+
+    class _RunawayBedrock:
+        def converse(self, **kw):
+            nonlocal calls
+            calls += 1
+            if "toolConfig" in kw:
+                return {
+                    "stopReason": "tool_use",
+                    "output": {
+                        "message": {
+                            "content": [
+                                {"toolUse": {"toolUseId": f"t{calls}", "name": handler.TOOL_SEARCH, "input": {"query": f"q{calls}"}}}
+                            ]
+                        }
+                    },
+                }
+            return {
+                "stopReason": "end_turn",
+                "output": {"message": {"content": [{"text": "Alice prefers a simple TTL cache [S1]."}]}},
+            }
+
+    monkeypatch.setattr(handler.boto3, "client", lambda *_a, **_kw: _RunawayBedrock())
+    res = handler._handle_ask(
+        cipher=cipher,
+        caller={"arn": "arn:aws:sts::111122223333:assumed-role/Team/bob", "is_slack": False},
+        params={"question": "How should we cache?"},
+    )
+    # 3 tool rounds + 1 finalize turn with toolConfig + 1 tool-free fallback when model still emits toolUse.
+    assert calls == handler.ASK_MAX_TOOL_ROUNDS + 2
+    assert "TTL cache" in res["answer"]
+    assert len(res["citations"]) == 1
+
+
+def test_slack_bot_fetches_slack_and_github_links_with_access_boundaries_and_app_jwt(monkeypatch):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    import slack_bot
+
+    # Extract Slack + GitHub links deduplicated and capped.
+    msg = (
+        "Check <https://work.slack.com/archives/C0PUB111/p1700000001000200?thread_ts=1700000000.000100|thread> "
+        "and <https://github.com/org-a/app/pull/42> and https://github.com/org-a/app/issues/7 "
+        "and https://github.com/org-a/app/commit/abcdef1"
+    )
+    links = slack_bot._extract_links(msg)
+    assert len(links) == slack_bot.MAX_LINKED_ITEMS
+    assert [ln["kind"] for ln in links] == ["slack", "github", "github"]
+
+    # Slack access boundaries: public joined ok, private in another channel blocked, private in DM requires membership.
+    slack_routes = {
+        "conversations.info": lambda p: {
+            "C0PUB111": {"ok": True, "channel": {"id": "C0PUB111", "name": "eng", "is_private": False, "is_member": True}},
+            "C0PRIV22": {"ok": True, "channel": {"id": "C0PRIV22", "name": "secret", "is_private": True, "is_member": True}},
+        }.get(p.get("channel"), {"ok": True, "channel": {"id": "C0OUT333", "name": "unjoined", "is_private": False, "is_member": False}}),
+        "conversations.members": lambda _p: {"ok": True, "members": ["U_MEMBER"], "response_metadata": {}},
+        "conversations.replies": lambda _p: {"ok": True, "messages": [{"ts": "1700000000.000100", "user": "U1", "text": "Deploy Lambda first."}]},
+        "users.info": lambda _p: {"ok": True, "user": {"profile": {"display_name": "Carol"}}},
+    }
+    monkeypatch.setattr(slack_bot, "_slack_get", lambda method, params, **_kw: slack_routes[method](params))
+    pub_res = slack_bot._fetch_slack_link(
+        {"kind": "slack", "channel": "C0PUB111", "ts": "1700000001.000200", "thread_ts": "1700000000.000100", "url": "https://w.slack.com/archives/C0PUB111/p1700000001000200"},
+        source_channel="C0OTHER4", asker_user_id="U_OUTSIDER", trigger="mention",
+    )
+    assert pub_res["status"] == slack_bot.LINK_STATUS_OK
+    assert "Deploy Lambda first." in pub_res["content"] and "Carol" in pub_res["content"]
+
+    priv_in_chan = slack_bot._fetch_slack_link(
+        {"kind": "slack", "channel": "C0PRIV22", "ts": "1700000001.000200", "thread_ts": "", "url": "https://w.slack.com/archives/C0PRIV22/p1700000001000200"},
+        source_channel="C0PUB111", asker_user_id="U_MEMBER", trigger="mention",
+    )
+    assert priv_in_chan["status"] != slack_bot.LINK_STATUS_OK
+
+    priv_dm_nonmember = slack_bot._fetch_slack_link(
+        {"kind": "slack", "channel": "C0PRIV22", "ts": "1700000001.000200", "thread_ts": "", "url": "https://w.slack.com/archives/C0PRIV22/p1700000001000200"},
+        source_channel="D0DM5555", asker_user_id="U_OUTSIDER", trigger="dm",
+    )
+    assert priv_dm_nonmember["status"] != slack_bot.LINK_STATUS_OK
+
+    priv_dm_member = slack_bot._fetch_slack_link(
+        {"kind": "slack", "channel": "C0PRIV22", "ts": "1700000001.000200", "thread_ts": "1700000000.000100", "url": "https://w.slack.com/archives/C0PRIV22/p1700000001000200"},
+        source_channel="D0DM5555", asker_user_id="U_MEMBER", trigger="dm",
+    )
+    assert priv_dm_member["status"] == slack_bot.LINK_STATUS_OK and "Deploy Lambda first." in priv_dm_member["content"]
+
+    # GitHub App RS256 JWT + installation token exchange + owner allowlist + PR fetch.
+    priv_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = priv_key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode("ascii")
+    monkeypatch.setenv("CLYNC_GITHUB_APP_ID", "12345")
+    monkeypatch.setenv("CLYNC_GITHUB_PRIVATE_KEY_PEM", pem)
+    monkeypatch.setenv("CLYNC_GITHUB_ALLOWED_OWNERS", "org-a")
+    monkeypatch.setattr(slack_bot, "_GH_PEM_CACHE", None)
+    monkeypatch.setattr(slack_bot, "_GH_INSTALL_IDS", {})
+    monkeypatch.setattr(slack_bot, "_GH_INSTALL_TOKENS", {})
+
+    gh_routes = {
+        "/orgs/org-a/installation": {"id": 999},
+        "/app/installations/999/access_tokens": {"token": "ghs_test_token", "expires_at": "2099-01-01T00:00:00Z"},
+        "/repos/org-a/app/pulls/42": {"title": "Remove silent fallback", "state": "open", "user": {"login": "bob"}, "base": {"ref": "main"}, "head": {"ref": "fix"}, "body": "Fail loud on missing config."},
+        "/repos/org-a/app/pulls/42/files?per_page=25": [{"filename": "app.py", "status": "modified", "additions": 3, "deletions": 1, "patch": "@@ -1 +1 @@\n+raise ValueError('missing')"}],
+        "/repos/org-a/app/issues/42/comments?per_page=15": [],
+    }
+    monkeypatch.setattr(slack_bot, "_github_request", lambda _m, path, *, token=None: gh_routes[path])
+    pr_item = slack_bot._fetch_github_link(
+        {"kind": "github", "owner": "org-a", "repo": "app", "subkind": "pull", "rest": "42", "url": "https://github.com/org-a/app/pull/42"}
+    )
+    assert pr_item["status"] == slack_bot.LINK_STATUS_OK
+    assert "Remove silent fallback" in pr_item["content"] and "raise ValueError('missing')" in pr_item["content"]
+    # Unlisted org must not receive org-a's installation token.
+    assert slack_bot._github_installation_token("other-org") is None
+
+
+    # Follow-up messages without a URL still pick up links from recent prior teammate turns.
+    monkeypatch.setattr(slack_bot, "_fetch_slack_link", lambda ln, **_kw: {"kind": "slack", "url": ln["url"], "title": "#eng", "status": slack_bot.LINK_STATUS_OK, "content": "hi"})
+    followup_links = slack_bot._collect_linked_context(
+        "try again",
+        source_channel="D0DM5555",
+        asker_user_id="U_MEMBER",
+        trigger="dm",
+        thread_context=[
+            {"speaker": "teammate", "text": "check https://w.slack.com/archives/C0PUB111/p1700000001000200"},
+            {"speaker": "Alice Bot", "text": "couldn't open it earlier"},
+        ],
+    )
+    assert len(followup_links) == 1 and followup_links[0]["status"] == slack_bot.LINK_STATUS_OK
+
+
+def test_handler_attaches_external_context_and_logs_only_metadata(monkeypatch, handler):
+    import clync_cipher
+
+    cipher = clync_cipher.ClyncCipher(b"\x05" * 32)
+    monkeypatch.setattr(handler, "_assert_bedrock_logging_off", lambda: None)
+    monkeypatch.setattr(handler, "_load_persona", lambda: {})
+    monkeypatch.setattr(handler, "_db", lambda *_a, **_kw: {})
+    captured: dict = {}
+    s3_puts: list[dict] = []
+
+    class _FakeAWS:
+        def converse(self, **kw):
+            captured.update(kw)
+            return {"stopReason": "end_turn", "output": {"message": {"content": [{"text": "Fail loud instead of swallowing."}]}}}
+
+        def put_object(self, **kw):
+            s3_puts.append(kw)
+            return {}
+
+    monkeypatch.setattr(handler, "STAGING_BUCKET", "owner-bucket")
+    monkeypatch.setattr(handler.boto3, "client", lambda *_a, **_kw: _FakeAWS())
+    handler._handle_ask(
+        cipher=cipher,
+        caller={"arn": "arn:aws:sts::111122223333:assumed-role/Team/bob", "is_slack": False},
+        params={
+            "question": "What would Alice say to this PR?",
+            "context": "PR #42 diff: except Exception: return None",
+            "linked_context": [
+                {"kind": "github", "url": "https://github.com/org/repo/pull/42", "title": "org/repo#42", "status": "ok", "content": "patch body"},
+                {"kind": "slack", "url": "https://w.slack.com/archives/C1/p1", "title": "#priv", "status": "inaccessible", "content": "restricted room"},
+            ],
+        },
+    )
+    user_msg = captured["messages"][0]["content"][0]["text"]
+    assert "except Exception: return None" in user_msg
+    assert "org/repo#42" in user_msg and "restricted room" in user_msg
+    saved = json.loads(s3_puts[0]["Body"].decode("utf-8"))
+    assert len(saved["external_links"]) == 2 and "patch body" not in json.dumps(saved)
 
 
 def test_list_owner_asks_reads_newest_first_and_filters_by_since_and_surface(tmp_path, monkeypatch):
