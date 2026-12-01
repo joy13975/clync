@@ -29,6 +29,7 @@ EMBED_MODEL = "BAAI/bge-m3"
 # the sync off the GPU entirely, which is the only real way to bound GPU use.
 EMBED_DEVICE = os.environ.get("CLYNC_EMBED_DEVICE")
 DENSE_DIM = 1024
+QUERY_MAX_LENGTH = 512                   # tokens kept when a query is embedded
 SPARSE_DIM = 250002          # XLM-R vocab; BGE-M3 lexical weights are token ids
 CHUNK_CHARS = 2000
 CHUNK_OVERLAP = 200
@@ -698,7 +699,7 @@ def hybrid_search(query: str = "", topk: int = TOPK, *, source: str = "all",
         return _browse(topk, source, facets, since, until, query=query)
 
     (qd,), (qs,) = (query_embedding if query_embedding is not None
-                    else _embed([query], max_length=512))
+                    else _embed([query], max_length=QUERY_MAX_LENGTH))
     qlang = _lang(query)
     try:
         qs_lit = _sparse_literal(qs)

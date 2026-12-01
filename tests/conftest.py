@@ -31,6 +31,12 @@ def _drop_pytest_db():
         c.execute("DROP DATABASE IF EXISTS clync_pytest WITH (FORCE)")
 
 
+@pytest.fixture(autouse=True)
+def _no_real_share_pushes(tmp_path_factory, monkeypatch):
+    """The daily job's share-push list is an empty temporary file, so no test run pushes a real share."""
+    monkeypatch.setattr(clync, "SHARE_PUSH_FILE", tmp_path_factory.mktemp("share_push") / "share_daily_push.json")
+
+
 @pytest.fixture
 def pg_test_db(monkeypatch):
     """A throwaway Postgres database in the contained cluster. Skips if the PG17 +
@@ -40,6 +46,8 @@ def pg_test_db(monkeypatch):
     if not search.available():
         pytest.skip("PG17 + pgvector toolchain not available")
     monkeypatch.setattr(clync, "PG_DB", "clync_pytest")
+    clync.init_cluster()
+    clync.start_cluster()            # the drop below connects, so the cluster must be up first
     _drop_pytest_db()                # fresh slate even if a prior run left one behind
     clync.ensure_cluster()           # creates clync_pytest + full schema in the cluster
     yield search

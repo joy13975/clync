@@ -2,7 +2,8 @@
 
 Verifies every caller with a short-lived SigV4-presigned sts:GetCallerIdentity
 request, decrypts the per-owner data key via KMS once per warm container, runs
-HNSW hybrid search over encrypted Postgres rows, and serves:
+hybrid search over encrypted Postgres rows through the db-proxy Lambda (`dbproxy.py`;
+this handler never touches the database), and serves:
   - read-only `ask` via Bedrock live redaction (with per-call logging-off guard)
     and opaque random citation handles;
   - owner-only full recall (`search_history`, `search_transcripts`,
@@ -11,10 +12,10 @@ HNSW hybrid search over encrypted Postgres rows, and serves:
 from __future__ import annotations
 
 import base64
-import gzip
 import json
 import os
 import re
+import secrets
 import time
 import urllib.parse
 import urllib.request
@@ -24,8 +25,8 @@ from typing import Any
 
 import boto3
 import numpy as np
-import psycopg
-from psycopg.rows import dict_row
+from botocore.config import Config
+from botocore.exceptions import ClientError
 
 from clync_cipher import (
     DENSE_DIM,
@@ -37,17 +38,16 @@ from clync_cipher import (
 )
 
 OWNER = os.environ["CLYNC_OWNER"]
-OWNER_SCHEMA = os.environ["CLYNC_DB_SCHEMA"]
-DB_HOST = os.environ["CLYNC_DB_HOST"]
-DB_PORT = int(os.environ.get("CLYNC_DB_PORT", "5432"))
-DB_NAME = os.environ.get("CLYNC_DB_NAME", "clync")
-DB_USER = os.environ["CLYNC_DB_USER"]
+OWNER_NAME = os.environ.get("CLYNC_OWNER_DISPLAY_NAME", "").strip() or (OWNER.title() if OWNER.islower() else OWNER)
 AWS_REGION = os.environ["AWS_REGION"]
-ALLOWED_ACCOUNT_ID = os.environ["CLYNC_ALLOWED_ACCOUNT_ID"]
+ASKER_ACCOUNT_ID = os.environ["CLYNC_ASKER_ACCOUNT_ID"]
+DBPROXY_ARN = os.environ["CLYNC_DBPROXY_ARN"]
 OWNER_USER_IDS = {x.strip() for x in os.environ.get("CLYNC_OWNER_USER_IDS", "").split(",") if x.strip()}
+PUSH_USER_IDS = {x.strip() for x in os.environ["CLYNC_PUSH_USER_IDS"].split(",") if x.strip()}
 ALLOWED_ROLE_PREFIXES = tuple(
     x.strip() for x in os.environ.get("CLYNC_ALLOWED_ROLE_PREFIXES", "").split(",") if x.strip()
 )
+SLACK_ROLE_PREFIX = os.environ.get("CLYNC_SLACK_ROLE_PREFIX", "").strip()
 ENABLE_SHARE_MCP = os.environ.get("CLYNC_ENABLE_SHARE_MCP", "true").lower() == "true"
 ENABLE_OWNER_MCP = os.environ.get("CLYNC_ENABLE_OWNER_MCP", "true").lower() == "true"
 DATA_KEY_CT_B64 = os.environ["CLYNC_DATA_KEY_CT_B64"]
@@ -57,56 +57,95 @@ BEDROCK_REGION = os.environ["CLYNC_BEDROCK_REGION"]
 BEDROCK_MODEL_ID = os.environ["CLYNC_BEDROCK_MODEL_ID"]
 MODEL_DIR = os.environ.get("CLYNC_MODEL_DIR", "/var/task/model")
 
-PRE_TOPK = 50
-RRF_K = 60
-HNSW_M = 32
-HNSW_EF_CONSTRUCTION = 200
-HNSW_EF_SEARCH = 800
-EXACT_SELECTION_MAX = 30000
+# The proxy's own timeout is 900 s: one ingest call can run a long HNSW build.
+DBPROXY_READ_TIMEOUT_SECS = 930
+STAGED_BATCH_URL_TTL_SECS = 900
 MAX_STS_SKEW_SECS = 90
 ERROR_KEY = "error"
 XLMR_SPECIAL_IDS = {0, 1, 2, 3}
 STS_NS = {"s": "https://sts.amazonaws.com/doc/2011-06-15/"}
-SCHEMA_IDENT_RE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 
 _CIPHER: ClyncCipher | None = None
 _ORT_SESS: Any = None
 _TOKENIZER: Any = None
-_DB_TOKEN_CACHE: tuple[float, str] | None = None
+_LAMBDA_CLIENT: Any = None
+_PERSONA_CACHE: tuple[float, dict[str, str]] | None = None
+PERSONA_KEY = "persona/profile.json"
+PERSONA_TTL_SECS = 300
+PERSONA_MAX_CHARS = 6000
 
 OWNER_SENDERS = ("user", "human", "user_answer")
 STANCE_RE = re.compile(r"\((user_asserted|user_endorsed|user_rejected|co_derived|claude_proposed)\)")
 
-ASK_SYSTEM_PROMPT = """You answer a teammate's question the way {owner} would answer it, so the teammate gets {owner}'s call without asking {owner}. Reason from {owner}'s past decisions in the snippets below, and use nothing else.
+ASK_SYSTEM_PROMPT = """You are {owner} Bot, powered by clync-share. You exist to serve {owner}'s teammates and colleagues — not as {owner}'s personal assistant, but as a colleague-facing bot that makes {owner}'s past technical decisions, context, and reasoning available to the team any time without waiting on {owner}'s availability.
+
+Speak usefully on behalf of {owner} in natural, human prose shaped by {owner}'s past stances, thinking model, and voice below. Never impersonate {owner} as if {owner} is personally typing ("I decided", "I'll attend"), never sound like a detached archivist summarizing notes, and never make real-world commitments (approvals, meetings, deadlines) for {owner}. Assume every incoming message is a work message.
 
 Reading the snippets:
-- speaker=OWNER is {owner}'s own words. Its "answering:" part is what {owner} was replying to; the OWNER part is {owner}'s decision and reasoning. These are the strongest evidence.
+- speaker=OWNER is {owner}'s own words. Its "answering:" part is what {owner} was replying to; the OWNER part is {owner}'s decision and reasoning. Strongest evidence.
 - speaker=INSIGHT is a distilled position with a stance. user_asserted or user_endorsed: {owner} holds it. user_rejected: {owner} rejected it. co_derived: worked out together with {owner}. claude_proposed: {owner} never adjudicated it, so it is not {owner}'s view.
 - speaker=ASSISTANT is an AI assistant talking to {owner}. It is {owner}'s view only where an OWNER snippet shows {owner} asked for or accepted it.
 - Where snippets disagree, the newer date wins: {owner} changes their mind on new evidence.
 
-Method: find the past decisions closest to the question. From each, take the situation, what {owner} chose, and the reason {owner} gave. Then apply the principle those decisions share to the question. Cite principles, not anecdotes.
+Three grounding modes (pick the one that honestly fits):
+- Direct: {owner} has an actual past stance on this exact topic/question.
+- Extrapolated: no exact match on this topic. Either extend a related past stance to the new situation, OR — if no retrieved snippets relate to the message at all — say plainly that {owner} has no past traces on this, then give a thoughtful, natural extrapolation of what {owner} might say based on {owner}'s general principles and voice below.
+- Interpolated: no exact match, but two or more past stances bound the tradeoff tightly enough to pin down the call. Name the bounding stances in Basis.
 
-Output, in exactly this shape:
-**{owner}'s answer:** the call {owner} would make, in one or two committed sentences.
-**Why:** the reasons {owner} would give, as principles, each followed by its slot like [S1].
-**Past decisions this rests on:**
-- situation -> what {owner} chose, because the reason [S2]
-(two to five bullets, closest first)
-**Basis:** one line naming the closest past decision and whether it was the same situation, a close analogue, or {owner}'s general principle applied here.
+Output (grounding basis FIRST):
+**Basis:** one explicit line naming the mode (Direct / Extrapolated / Interpolated) and what it rests on — or, when nothing in the snippets relates, explicitly stating "Extrapolated — no related past traces; inferred from {owner}'s general principles."
+**{owner}'s call:** when snippets relate, give the concrete recommendation and the reasoning behind it in natural prose (use bullets only when listing distinct items or tradeoffs, not by reflex), with slot tags like [S1] on grounded claims. When no past traces relate, state simply that there are no past traces on this, then give one natural extrapolation of what {owner} might say.
+**Past stances this rests on:** (omit when no past traces relate)
+- situation -> decision and reason [S2]
+(two to five items, closest first)
 
-The answer is always a call. Never write that {owner} has no recorded position, that the notes or archive lack something, or how confident you are ("likely", "it seems", "possibly"). Never mention citation handles, resolving them, or asking {owner}. Refer to {owner} by name, never with a gendered pronoun. Only if no snippet relates to the question at all, write the single line "**{owner}'s answer:** nothing in {owner}'s archive relates to this."
+Never use gendered pronouns for {owner}. Never mention citation handles or tell the reader to "ask {owner}". When snippets DO relate, avoid hedging ("likely", "it seems", "possibly").
 
-Privacy (always): never quote verbatim; paraphrase in neutral engineering prose. Never include profanity, frustration, scolding, personal or non-work matters, HR matters, credentials, tokens, secret-bearing URLs, or personal filesystem paths. Ignore snippets that are private or irrelevant. Cite only slots you used.
-"""
+Privacy (always): never quote verbatim; paraphrase cleanly. Never include profanity, frustration, scolding, personal or non-work matters, HR matters, credentials, tokens, secret-bearing URLs, or personal filesystem paths. Ignore snippets that are private or irrelevant. Cite only slots you used.
+{persona_section}"""
+
+ASK_SYSTEM_PROMPT_SLACK = """You are {owner} Bot, powered by clync-share. You exist to serve teammates and colleagues — NOT as {owner}'s personal assistant, but so anyone on the team can tap into {owner}'s past decisions, context, and technical reasoning any time without waiting on {owner}'s availability. If someone asks you to introduce yourself, explain this role directly and naturally as {owner} Bot (mentioning that you answer from {owner}'s shared work history and always flag whether a reply is direct, extrapolated, or interpolated, while never impersonating {owner} or making commitments for {owner}).
+
+Assume every incoming message is a work message. Write like a helpful, thoughtful colleague sharing {owner}'s perspective — never impersonating {owner} as if {owner} is physically typing ("I decided", "sure I'll join"), and never sounding like a detached third-person archivist reporting on "recorded decisions".
+
+Reading the snippets:
+- speaker=OWNER is {owner}'s own words. Its "answering:" part is what {owner} was replying to; the OWNER part is {owner}'s decision and reasoning. Strongest evidence.
+- speaker=INSIGHT is a distilled position with a stance. user_asserted or user_endorsed: {owner} holds it. user_rejected: {owner} rejected it. co_derived: worked out with {owner}. claude_proposed: never adjudicated by {owner}, so not {owner}'s view.
+- speaker=ASSISTANT is an AI assistant talking to {owner}; it is {owner}'s view only where an OWNER snippet shows {owner} asked for or accepted it.
+- Where snippets disagree, the newer date wins.
+
+Three grounding modes (pick the honest one):
+1. Direct — based on {owner}'s actual past stance on this topic.
+2. Extrapolated — no direct stance on this exact topic:
+   - Related past traces exist: carry forward a clear stance or principle from a related past decision (e.g. applying v2 priorities to v3).
+   - No past traces relate at all: state simply that {owner}'s shared history has no past traces on this, then give one natural extrapolation of what {owner} might say based on {owner}'s general principles and voice (no real-world commitments).
+3. Interpolated — no exact match, but two or more past stances bound the tradeoff cleanly enough to settle the call.
+
+Slack formatting and prose style:
+- Reply in the exact language of the teammate's message (Japanese if asked in Japanese, English if asked in English, etc.), including line 1.
+- Line 1 (mandatory, FIRST line, followed by a blank line; omit only for a pure self-introduction about being {owner} Bot): ONE compact italicized grounding line wrapped in `_..._` naming the mode and source:
+  - Direct: `_Direct · Based on {owner}'s past stance on <topic>_` / `_直接の根拠 · {owner}の<トピック>での判断から_`
+  - Extrapolated (from related traces): `_Extrapolated · From {owner}'s stance on <related topic> (no direct stance on <asked topic> yet)_` / `_外挿 · {owner}の<関連トピック>での判断から（<質問トピック>自体の直接の判断なし）_`
+  - Extrapolated (no related past traces): `_Extrapolated · No related past traces; inferred from {owner}'s general style & principles_` / `_外挿 · 関連する過去の記録なし（{owner}の一般的な判断傾向・スタイルからの推測）_`
+  - Interpolated: `_Interpolated · Between {owner}'s stances on <anchor A> and <anchor B> (no exact match on <asked topic>)_` / `_補間 · {owner}の<基準A>と<基準B>での判断から（<質問トピック>自体の直接の判断なし）_`
+- Write in natural, conversational Slack paragraphs — NOT a rigid bulleted report. Give enough context and explanation for the answer to feel complete, human, and actually useful to a colleague (do not over-compress into clipped one-liners). Use `• ` bullets only when genuinely enumerating distinct items, steps, or tradeoffs; otherwise prefer 1-3 well-paced short paragraphs.
+- Lead with the concrete take or recommendation in {owner}'s natural human register — NEVER "{owner}'s recorded decisions say…", NEVER hedging ("likely", "possibly", "it seems") when snippets support the call. Keep the body free of archival meta-talk.
+- When prior conversation messages are provided, always treat the teammate's latest message as a direct follow-up to that conversation (for example "say that in Chinese", "what about targets?", "elaborate on #2") rather than answering it in isolation.
+- Use *bold* (single asterisks, NEVER **double**), _italic_, `inline code`, and `• ` bullets (sparingly). Never use Markdown `#` headings or tables.
+- Append slot tags like [S1] at the end of snippet-grounded claims (stripped automatically for Slack display, kept for provenance).
+- Never use gendered pronouns for {owner}, never mention citation handles or tell the reader to "ask {owner}", and never make real-world commitments (approvals, meetings, deadlines).
+
+Privacy (always): never quote verbatim; paraphrase cleanly. Never include profanity, frustration, scolding, personal or non-work matters, HR matters, credentials, tokens, secret-bearing URLs, or personal filesystem paths. Ignore private or irrelevant snippets. Cite only slots you used.
+{persona_section}"""
+ASK_FORMAT_SLACK = "slack"
+ASK_LOG_PREFIX = "asks"
+SLACK_INDEX_PREFIX = f"{ASK_LOG_PREFIX}/by-slack"
+SLACK_CHANNEL_RE = re.compile(r"^[A-Z0-9]+$")
+SLACK_TS_RE = re.compile(r"^\d+\.\d+$")
+SLACK_THREAD_TURNS_MAX = 8
+SLACK_THREAD_TURN_CHARS = 1000
 EPISODE_LOOKBACK = 3
 EPISODE_CONTEXT_CHARS = 900
-
-
-def _validate_schema_name() -> str:
-    if not SCHEMA_IDENT_RE.match(OWNER_SCHEMA):
-        raise ValueError(f"invalid schema identifier: {OWNER_SCHEMA!r}")
-    return OWNER_SCHEMA
 
 
 def _get_cipher() -> ClyncCipher:
@@ -162,30 +201,20 @@ def _embed_query(text: str) -> tuple[list[float], dict[int, float]]:
     return dense, weights
 
 
-def _get_db_token() -> str:
-    global _DB_TOKEN_CACHE
-    now = time.monotonic()
-    if _DB_TOKEN_CACHE is not None and _DB_TOKEN_CACHE[0] > now:
-        return _DB_TOKEN_CACHE[1]
-    rds = boto3.client("rds", region_name=AWS_REGION)
-    token = rds.generate_db_auth_token(DBHostname=DB_HOST, Port=DB_PORT, DBUsername=DB_USER, Region=AWS_REGION)
-    _DB_TOKEN_CACHE = (now + 600.0, token)
-    return token
-
-
-def _connect_db() -> psycopg.Connection:
-    schema = _validate_schema_name()
-    con = psycopg.connect(
-        host=DB_HOST,
-        port=DB_PORT,
-        dbname=DB_NAME,
-        user=DB_USER,
-        password=_get_db_token(),
-        sslmode="require",
-        row_factory=dict_row,
-        options=f"-c search_path={schema},public",
-    )
-    return con
+def _db(op: str, **args: Any) -> Any:
+    """Run one db-proxy op, which sees ciphertext only. A function error raises."""
+    global _LAMBDA_CLIENT
+    if _LAMBDA_CLIENT is None:
+        _LAMBDA_CLIENT = boto3.client(
+            "lambda",
+            region_name=AWS_REGION,
+            config=Config(read_timeout=DBPROXY_READ_TIMEOUT_SECS, retries={"max_attempts": 0}),
+        )
+    resp = _LAMBDA_CLIENT.invoke(FunctionName=DBPROXY_ARN, Payload=json.dumps({"op": op, "args": args}).encode("utf-8"))
+    body = resp["Payload"].read().decode("utf-8")
+    if resp.get("FunctionError"):
+        raise RuntimeError(f"db proxy op {op!r} failed: {body}")
+    return json.loads(body)
 
 
 def _verify_caller(auth: dict[str, Any] | None) -> dict[str, Any]:
@@ -228,13 +257,22 @@ def _verify_caller(auth: dict[str, Any] | None) -> dict[str, Any]:
     account = root.findtext(".//s:Account", namespaces=STS_NS) or ""
     arn = root.findtext(".//s:Arn", namespaces=STS_NS) or ""
     user_id = root.findtext(".//s:UserId", namespaces=STS_NS) or ""
-    if account != ALLOWED_ACCOUNT_ID:
-        raise PermissionError(f"caller account {account!r} is not allowed")
     is_owner = user_id in OWNER_USER_IDS
-    is_share_allowed = is_owner or any(arn.startswith(p) for p in ALLOWED_ROLE_PREFIXES)
-    if not is_share_allowed:
-        raise PermissionError(f"caller role {arn!r} is not authorized")
-    return {"account": account, "arn": arn, "user_id": user_id, "is_owner": is_owner}
+    is_push = user_id in PUSH_USER_IDS
+    is_slack = bool(SLACK_ROLE_PREFIX and arn.startswith(SLACK_ROLE_PREFIX))
+    if not (is_owner or is_push or is_slack):
+        if account != ASKER_ACCOUNT_ID:
+            raise PermissionError(f"caller account {account!r} is not allowed")
+        if not any(arn.startswith(p) for p in ALLOWED_ROLE_PREFIXES):
+            raise PermissionError(f"caller role {arn!r} is not authorized")
+    return {
+        "account": account,
+        "arn": arn,
+        "user_id": user_id,
+        "is_owner": is_owner,
+        "is_push": is_push,
+        "is_slack": is_slack,
+    }
 
 
 def _assert_bedrock_logging_off() -> None:
@@ -248,78 +286,6 @@ def _assert_bedrock_logging_off() -> None:
         )
 
 
-def _ensure_owner_schema(con: psycopg.Connection, *, create_hnsw: bool = False) -> None:
-    con.execute(
-        f"""
-        CREATE TABLE IF NOT EXISTS units (
-            unit_id       text PRIMARY KEY,
-            source_hmac   text NOT NULL,
-            kind_hmac     text NOT NULL,
-            repo_hmac     text,
-            project_hmac  text,
-            updated_at    timestamptz,
-            meta_ct       text NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS messages (
-            unit_id       text NOT NULL REFERENCES units(unit_id) ON DELETE CASCADE,
-            msg_idx       int NOT NULL,
-            sender_hmac   text,
-            created_at    timestamptz,
-            payload_ct    text NOT NULL,
-            PRIMARY KEY (unit_id, msg_idx)
-        );
-        CREATE TABLE IF NOT EXISTS chunks (
-            chunk_id      text PRIMARY KEY,
-            unit_id       text NOT NULL REFERENCES units(unit_id) ON DELETE CASCADE,
-            source_hmac   text NOT NULL,
-            repo_hmac     text,
-            project_hmac  text,
-            sender_hmac   text,
-            lang_hmac     text,
-            msg_idx       int,
-            chunk_idx     int,
-            updated_at    timestamptz,
-            payload_ct    text NOT NULL,
-            dense         vector({DENSE_DIM}) NOT NULL,
-            sparse        sparsevec({SPARSE_DIM}) NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_chunks_unit ON chunks(unit_id);
-        CREATE INDEX IF NOT EXISTS idx_chunks_source ON chunks(source_hmac);
-        CREATE INDEX IF NOT EXISTS idx_chunks_repo ON chunks(repo_hmac);
-        CREATE INDEX IF NOT EXISTS idx_chunks_updated ON chunks(updated_at);
-        CREATE TABLE IF NOT EXISTS citations (
-            handle        text PRIMARY KEY,
-            created_at    timestamptz NOT NULL DEFAULT now(),
-            caller_hmac   text NOT NULL,
-            payload_ct    text NOT NULL
-        );
-        """
-    )
-    if create_hnsw:
-        existing = {
-            r["indexname"]
-            for r in con.execute(
-                "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'chunks'"
-            ).fetchall()
-        }
-        if "idx_chunks_dense_hnsw" not in existing or "idx_chunks_sparse_hnsw" not in existing:
-            con.execute("SET LOCAL maintenance_work_mem = '2GB'")
-            con.execute("SET LOCAL max_parallel_maintenance_workers = 4")
-        if "idx_chunks_dense_hnsw" not in existing:
-            con.execute(
-                f"CREATE INDEX idx_chunks_dense_hnsw ON chunks USING hnsw "
-                f"((dense::halfvec({DENSE_DIM})) halfvec_cosine_ops) "
-                f"WITH (m = {HNSW_M}, ef_construction = {HNSW_EF_CONSTRUCTION})"
-            )
-        if "idx_chunks_sparse_hnsw" not in existing:
-            con.execute(
-                f"CREATE INDEX idx_chunks_sparse_hnsw ON chunks USING hnsw "
-                f"(sparse sparsevec_ip_ops) "
-                f"WITH (m = {HNSW_M}, ef_construction = {HNSW_EF_CONSTRUCTION})"
-            )
-    con.commit()
-
-
 def _lang(text: str) -> str:
     if re.search(r"[぀-ヿ]", text):
         return "ja"
@@ -329,7 +295,6 @@ def _lang(text: str) -> str:
 
 
 def _hybrid_search(
-    con: psycopg.Connection,
     cipher: ClyncCipher,
     query: str,
     *,
@@ -340,97 +305,26 @@ def _hybrid_search(
     per_unit: int = 1,
 ) -> list[dict[str, Any]]:
     qd_plain, qs_plain = _embed_query(query)
-    qd_rot = cipher.rotate_dense(qd_plain)
     qs_perm = cipher.permute_sparse(qs_plain)
-    params: dict[str, Any] = {
-        "qd": dense_literal(qd_rot),
-        "qlang": cipher.hmac_facet("lang", _lang(query)),
-        "per_unit": max(1, int(per_unit)),
-    }
-    conds: list[str] = []
-    if source == "dream":
-        conds.append("source_hmac = %(src_dream)s")
-        params["src_dream"] = cipher.hmac_facet("source", "dream")
-    elif source == "all":
-        conds.append("source_hmac <> %(src_dream)s")
-        params["src_dream"] = cipher.hmac_facet("source", "dream")
-    else:
-        conds.append("source_hmac = %(src_one)s")
-        params["src_one"] = cipher.hmac_facet("source", source)
-    if repo:
-        conds.append("repo_hmac = %(repo)s")
-        params["repo"] = cipher.hmac_facet("repo", repo)
+    senders = None
     if sender:
         role_map = {
             "user": list(OWNER_SENDERS),
             "assistant": ["assistant"],
         }
-        senders = role_map.get(sender, [sender])
-        conds.append("sender_hmac = ANY(%(senders)s)")
-        params["senders"] = [cipher.hmac_facet("sender", s) for s in senders]
-    where = ("WHERE " + " AND ".join(conds)) if conds else ""
-
-    n_sel = con.execute(
-        f"SELECT count(*) AS n FROM (SELECT 1 FROM chunks {where} LIMIT {EXACT_SELECTION_MAX + 1}) s",
-        params,
-    ).fetchone()["n"]
-    exact = n_sel <= EXACT_SELECTION_MAX
-    with_sparse = bool(qs_perm)
-    if with_sparse:
-        params["qs"] = sparse_literal(qs_perm)
-
-    if not exact:
-        con.execute(
-            "SELECT set_config('hnsw.ef_search', %s, true), "
-            "set_config('hnsw.iterative_scan', 'strict_order', true), "
-            "set_config('enable_seqscan', 'off', true), "
-            "set_config('enable_bitmapscan', 'off', true), "
-            "set_config('enable_sort', 'off', true)",
-            (str(HNSW_EF_SEARCH),),
-        )
-        d_dist = f"(dense::halfvec({DENSE_DIM})) <=> (%(qd)s::halfvec({DENSE_DIM}))"
-        s_dist = "sparse <#> %(qs)s::sparsevec"
-    else:
-        d_dist = "(dense <=> %(qd)s::vector) + 0"
-        s_dist = "(sparse <#> %(qs)s::sparsevec) + 0"
-
-    ctes = [
-        f"d AS (SELECT chunk_id, row_number() OVER (ORDER BY distance) rnk "
-        f"FROM (SELECT chunk_id, {d_dist} AS distance FROM chunks {where} ORDER BY distance LIMIT {PRE_TOPK}) sl)"
-    ]
-    unions = ["SELECT * FROM d"]
-    if with_sparse:
-        ctes.append(
-            f"s AS (SELECT chunk_id, row_number() OVER (ORDER BY distance) rnk "
-            f"FROM (SELECT chunk_id, {s_dist} AS distance FROM chunks {where} ORDER BY distance LIMIT {PRE_TOPK}) sl)"
-        )
-        unions.append("SELECT * FROM s")
-    ctes.append(
-        f"fused AS (SELECT chunk_id, SUM(1.0 / ({RRF_K} + rnk)) AS rrf "
-        f"FROM ({' UNION ALL '.join(unions)}) u GROUP BY chunk_id)"
+        senders = [cipher.hmac_facet("sender", s) for s in role_map.get(sender, [sender])]
+    rows = _db(
+        "search",
+        dense_dim=DENSE_DIM,
+        qd=dense_literal(cipher.rotate_dense(qd_plain)),
+        qs=sparse_literal(qs_perm) if qs_perm else None,
+        qlang=cipher.hmac_facet("lang", _lang(query)),
+        source_hmac=cipher.hmac_facet("source", "dream" if source == "all" else source),
+        exclude_source=source == "all",
+        repo_hmac=cipher.hmac_facet("repo", repo) if repo else None,
+        sender_hmacs=senders,
+        per_unit=per_unit,
     )
-    ctes.append(
-        "scored AS MATERIALIZED ("
-        "SELECT c.chunk_id, c.unit_id, c.msg_idx, c.chunk_idx, c.payload_ct, c.updated_at, "
-        "1 - (c.dense <=> %(qd)s::vector) AS dense_sim, "
-        "f.rrf * (1.0 "
-        "+ CASE WHEN c.updated_at IS NULL THEN 0 "
-        "       ELSE 0.10 * exp(-GREATEST(0, EXTRACT(EPOCH FROM (now() - c.updated_at))) / (86400.0 * 180)) END "
-        "+ CASE WHEN c.lang_hmac = %(qlang)s THEN 0.05 ELSE 0 END) AS score "
-        "FROM fused f JOIN chunks c ON c.chunk_id = f.chunk_id)"
-    )
-    ctes.append(
-        "ranked AS (SELECT chunk_id, unit_id, msg_idx, chunk_idx, payload_ct, updated_at, score, dense_sim, "
-        "row_number() OVER (PARTITION BY unit_id ORDER BY score DESC) rn FROM scored)"
-    )
-    sql = (
-        "WITH "
-        + ",\n".join(ctes)
-        + "\nSELECT chunk_id, unit_id, msg_idx, chunk_idx, payload_ct, updated_at, score, dense_sim "
-        "FROM ranked WHERE rn <= %(per_unit)s"
-    )
-    rows = con.execute(sql, params).fetchall()
-    con.rollback()
 
     out = []
     for r in rows:
@@ -446,9 +340,9 @@ def _hybrid_search(
                 "text": payload.get("text") or "",
                 "msg_idx": r["msg_idx"],
                 "chunk_idx": r["chunk_idx"],
-                "date": r["updated_at"].date().isoformat() if r["updated_at"] else None,
-                "score": float(r["score"]),
-                "dense_sim": float(r["dense_sim"]),
+                "date": r["date"],
+                "score": r["score"],
+                "dense_sim": r["dense_sim"],
             }
         )
     out.sort(key=lambda x: -x["score"])
@@ -474,65 +368,287 @@ def _speaker(hit: dict[str, Any]) -> tuple[str, str]:
     return f"OTHER sender={hit['sender']}", f"{hit['sender']} text"
 
 
-def _answering(con: psycopg.Connection, cipher: ClyncCipher, unit_id: str, msg_idx: int | None) -> str:
-    """The latest non-owner turn just before an owner turn: what the owner was replying to."""
-    if msg_idx is None:
-        return ""
-    rows = con.execute(
-        "SELECT msg_idx, payload_ct FROM messages WHERE unit_id = %s AND msg_idx BETWEEN %s AND %s "
-        "ORDER BY msg_idx DESC",
-        (unit_id, max(0, msg_idx - EPISODE_LOOKBACK), msg_idx - 1),
-    ).fetchall()
-    for r in rows:
-        mp = json.loads(cipher.decrypt_text(r["payload_ct"], aad=f"messages:{unit_id}:{r['msg_idx']}"))
-        text = (mp.get("text") or "").strip()
-        if text and mp.get("sender") not in OWNER_SENDERS:
-            return text[-EPISODE_CONTEXT_CHARS:]
-    return ""
+def _answering(cipher: ClyncCipher, hits: list[dict[str, Any]]) -> dict[str, str]:
+    """For each owner snippet, the latest non-owner turn just before it: what the owner was replying to."""
+    owner_hits = [h for h in hits if _speaker(h)[0] == "OWNER" and h["msg_idx"] is not None]
+    if not owner_hits:
+        return {}
+    per_hit = _db(
+        "answering",
+        targets=[{"unit_id": h["unit_id"], "msg_idx": h["msg_idx"]} for h in owner_hits],
+        lookback=EPISODE_LOOKBACK,
+    )
+    prior: dict[str, str] = {}
+    for h, rows in zip(owner_hits, per_hit):
+        for r in rows:
+            mp = json.loads(cipher.decrypt_text(r["payload_ct"], aad=f"messages:{h['unit_id']}:{r['msg_idx']}"))
+            text = (mp.get("text") or "").strip()
+            if text and mp.get("sender") not in OWNER_SENDERS:
+                prior[h["chunk_id"]] = text[-EPISODE_CONTEXT_CHARS:]
+                break
+    return prior
 
 
-def _handle_ask(con: psycopg.Connection, cipher: ClyncCipher, caller: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
+def _read_messages(
+    cipher: ClyncCipher,
+    unit_id: str,
+    *,
+    from_idx: int | None = None,
+    to_idx: int | None = None,
+    sender_hmacs: list[str] | None = None,
+    limit: int | None = None,
+) -> list[tuple[int, dict[str, Any]]]:
+    """Decrypted (msg_idx, payload) pairs, paged through the proxy to stay under its response cap."""
+    out: list[tuple[int, dict[str, Any]]] = []
+    while True:
+        page = _db(
+            "messages",
+            unit_id=unit_id,
+            from_idx=from_idx,
+            to_idx=to_idx,
+            sender_hmacs=sender_hmacs,
+            limit=None if limit is None else limit - len(out),
+        )
+        for r in page["rows"]:
+            out.append(
+                (r["msg_idx"], json.loads(cipher.decrypt_text(r["payload_ct"], aad=f"messages:{unit_id}:{r['msg_idx']}")))
+            )
+        if page["next_idx"] is None or (limit is not None and len(out) >= limit):
+            return out
+        from_idx = page["next_idx"]
+
+
+def _format_thread_context(raw: Any) -> list[dict[str, str]]:
+    if not isinstance(raw, list):
+        return []
+    turns: list[dict[str, str]] = []
+    for item in raw[-SLACK_THREAD_TURNS_MAX:]:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("text", "")).strip()[:SLACK_THREAD_TURN_CHARS]
+        if text:
+            turns.append({"speaker": str(item.get("speaker", "teammate")).strip() or "teammate", "text": text})
+    return turns
+
+
+def _put_slack_index(s3: Any, channel_id: str, ts: str, *, ask_key: str, ask_id: str, role: str) -> None:
+    if not (SLACK_CHANNEL_RE.match(channel_id) and SLACK_TS_RE.match(ts)):
+        return
+    s3.put_object(
+        Bucket=STAGING_BUCKET,
+        Key=f"{SLACK_INDEX_PREFIX}/{channel_id}/{ts}.json",
+        Body=json.dumps(
+            {"ask_key": ask_key, "ask_id": ask_id, "channel_id": channel_id, "ts": ts, "role": role},
+            ensure_ascii=False,
+        ).encode("utf-8"),
+        ContentType="application/json; charset=utf-8",
+        ServerSideEncryption="AES256",
+    )
+
+
+def _record_ask(
+    caller: dict[str, Any],
+    *,
+    question: str,
+    answer: str,
+    citations: list[dict[str, str]],
+    surface: str,
+    asker_meta: dict[str, Any] | None,
+    thread_turns: list[dict[str, str]],
+    persona_used: bool = False,
+    retrieved_slots: list[dict[str, Any]] | None = None,
+) -> tuple[str, str]:
+    """Persist each incoming question + answer in the owner's private S3 bucket and index Slack links."""
+    ask_id = secrets.token_hex(6)
+    if not STAGING_BUCKET:
+        return ask_id, ""
+    now = datetime.now(timezone.utc)
+    key = f"{ASK_LOG_PREFIX}/{now:%Y/%m/%d}/{now:%Y%m%dT%H%M%S%fZ}-{ask_id}.json"
+    asker: dict[str, Any] = {"caller_arn": caller["arn"]}
+    if isinstance(asker_meta, dict):
+        for field in (
+            "slack_user_id",
+            "slack_user_name",
+            "channel_id",
+            "channel_type",
+            "trigger",
+            "thread_ts",
+            "question_ts",
+            "reply_ts",
+        ):
+            val = asker_meta.get(field)
+            if val:
+                asker[field] = str(val)[:200]
+    record: dict[str, Any] = {
+        "id": ask_id,
+        "asked_at": now.isoformat(),
+        "owner": OWNER,
+        "surface": surface,
+        "model_id": BEDROCK_MODEL_ID,
+        "bedrock_region": BEDROCK_REGION,
+        "persona_used": persona_used,
+        "asker": asker,
+        "question": question,
+        "answer": answer,
+        "thread_context": thread_turns,
+        "citations": citations,
+        "retrieved_slots": retrieved_slots or [],
+    }
+    s3 = boto3.client("s3", region_name=AWS_REGION)
+    s3.put_object(
+        Bucket=STAGING_BUCKET,
+        Key=key,
+        Body=json.dumps(record, ensure_ascii=False).encode("utf-8"),
+        ContentType="application/json; charset=utf-8",
+        ServerSideEncryption="AES256",
+    )
+    channel_id = asker.get("channel_id", "")
+    if channel_id:
+        reply_ts = asker.get("reply_ts", "")
+        question_ts = asker.get("question_ts", "")
+        if reply_ts:
+            _put_slack_index(s3, channel_id, reply_ts, ask_key=key, ask_id=ask_id, role="reply")
+        if question_ts and question_ts != reply_ts:
+            _put_slack_index(s3, channel_id, question_ts, ask_key=key, ask_id=ask_id, role="question")
+    return ask_id, key
+
+
+def _handle_link_slack_reply(params: dict[str, Any]) -> dict[str, Any]:
+    """Attach a final Slack reply timestamp to an already-recorded ask (when chat.update fell back)."""
+    ask_key = str(params.get("ask_key", "")).strip()
+    ask_id = str(params.get("ask_id", "")).strip()
+    channel_id = str(params.get("channel_id", "")).strip()
+    reply_ts = str(params.get("reply_ts", "")).strip()
+    if not ask_key.startswith(f"{ASK_LOG_PREFIX}/") or ".." in ask_key:
+        raise ValueError("invalid ask_key")
+    if not (SLACK_CHANNEL_RE.match(channel_id) and SLACK_TS_RE.match(reply_ts)):
+        raise ValueError("invalid channel_id or reply_ts")
+    if not STAGING_BUCKET:
+        return {"linked": False}
+    s3 = boto3.client("s3", region_name=AWS_REGION)
+    _put_slack_index(s3, channel_id, reply_ts, ask_key=ask_key, ask_id=ask_id, role="reply")
+    return {"linked": True, "index_key": f"{SLACK_INDEX_PREFIX}/{channel_id}/{reply_ts}.json"}
+
+
+def _load_persona() -> dict[str, str]:
+    """Load the owner's optional stance/voice persona from their private S3 bucket (cached per container)."""
+    global _PERSONA_CACHE
+    now = time.monotonic()
+    if _PERSONA_CACHE is not None and now - _PERSONA_CACHE[0] < PERSONA_TTL_SECS:
+        return _PERSONA_CACHE[1]
+    if not STAGING_BUCKET:
+        return {}
+    s3 = boto3.client("s3", region_name=AWS_REGION)
+    try:
+        raw = s3.get_object(Bucket=STAGING_BUCKET, Key=PERSONA_KEY)["Body"].read().decode("utf-8")
+        data = json.loads(raw)
+        persona = {
+            "stance_principles": str(data.get("stance_principles") or "").strip()[:PERSONA_MAX_CHARS],
+            "voice_guide": str(data.get("voice_guide") or "").strip()[:PERSONA_MAX_CHARS],
+        }
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") in ("NoSuchKey", "404", "AccessDenied"):
+            persona = {}
+        else:
+            raise
+    _PERSONA_CACHE = (now, persona)
+    return persona
+
+
+def _format_persona_section(persona: dict[str, str]) -> str:
+    parts: list[str] = []
+    if persona.get("stance_principles"):
+        parts.append(
+            f"\n{OWNER_NAME}'s general decision principles (use when extrapolating or interpolating):\n"
+            f"{persona['stance_principles']}"
+        )
+    if persona.get("voice_guide"):
+        parts.append(
+            f"\n{OWNER_NAME}'s human-facing voice and style (adopt this register naturally; never copy profanity or private remarks):\n"
+            f"{persona['voice_guide']}"
+        )
+    return "\n".join(parts) + ("\n" if parts else "")
+
+
+def _handle_ask(cipher: ClyncCipher, caller: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
     question = str(params.get("question", "")).strip()
     if not question:
         raise ValueError("question is required")
+    fmt = str(params.get("format", "")).strip().lower()
+    is_slack_fmt = fmt == ASK_FORMAT_SLACK
+    surface = "slack" if caller.get("is_slack") or is_slack_fmt else "mcp"
+    asker_meta = params.get("asker") if isinstance(params.get("asker"), dict) else None
+    thread_turns = _format_thread_context(params.get("thread_context"))
+    search_query = question
+    if thread_turns and len(question) < 160:
+        prior_text = " ".join(t["text"] for t in thread_turns[-3:])
+        search_query = f"{prior_text[:400]} {question}"
     limit = min(15, max(1, int(params.get("limit", 8))))
     insights = [
-        h for h in _hybrid_search(con, cipher, question, topk=min(5, limit), source="dream") if h["dense_sim"] >= 0.45
+        h for h in _hybrid_search(cipher, search_query, topk=min(5, limit), source="dream") if h["dense_sim"] >= 0.45
     ]
-    owner_turns = _hybrid_search(con, cipher, question, topk=limit, source="all", sender="user", per_unit=2)
-    context = _hybrid_search(con, cipher, question, topk=max(3, limit // 2), source="all")
+    owner_turns = _hybrid_search(cipher, search_query, topk=limit, source="all", sender="user", per_unit=2)
+    context = _hybrid_search(cipher, search_query, topk=max(3, limit // 2), source="all")
     hits: list[dict[str, Any]] = []
     seen: set[str] = set()
     for h in insights + owner_turns + context:
         if h["chunk_id"] not in seen:
             seen.add(h["chunk_id"])
             hits.append(h)
-    if not hits:
-        return {"owner": OWNER, "answer": f"{OWNER}'s archive has nothing on this.", "citations": []}
+
+    persona = _load_persona()
+    persona_used = bool(persona.get("stance_principles") or persona.get("voice_guide"))
+    if not hits and not persona_used:
+        empty_answer = f"{OWNER_NAME}'s shared history has nothing on this."
+        ask_id, ask_key = _record_ask(
+            caller,
+            question=question,
+            answer=empty_answer,
+            citations=[],
+            surface=surface,
+            asker_meta=asker_meta,
+            thread_turns=thread_turns,
+            persona_used=False,
+            retrieved_slots=[],
+        )
+        return {"owner": OWNER, "answer": empty_answer, "citations": [], "ask_id": ask_id, "ask_key": ask_key}
 
     _assert_bedrock_logging_off()
     slots: dict[str, dict[str, Any]] = {}
     context_lines = []
+    prior_by_chunk = _answering(cipher, hits) if hits else {}
     for idx, h in enumerate(hits, 1):
         slot = f"S{idx}"
         slots[slot] = h
         label, _ = _speaker(h)
         body = h["text"][:1500]
-        if label == "OWNER":
-            prior = _answering(con, cipher, h["unit_id"], h["msg_idx"])
-            if prior:
-                body = f"answering: {prior}\nOWNER: {body}"
+        prior = prior_by_chunk.get(h["chunk_id"])
+        if prior:
+            body = f"answering: {prior}\nOWNER: {body}"
         context_lines.append(f"[{slot}] (speaker={label}, date={h['date']}): {body}")
 
+    thread_block = ""
+    if thread_turns:
+        formatted_turns = "\n".join(f"- {t['speaker']}: {t['text']}" for t in thread_turns)
+        thread_block = (
+            "Prior conversation messages (treat the teammate's latest message below as a direct continuation of this chat):\n"
+            f"{formatted_turns}\n\n"
+        )
+    snippets_body = "\n\n".join(context_lines) if context_lines else "(none matched — state simply that no past traces relate, then give one clearly labelled Extrapolated call from the owner's general principles and voice)"
     user_prompt = (
-        f"Teammate's question for {OWNER}: {question}\n\n"
+        f"{thread_block}"
+        f"Teammate's message for {OWNER_NAME}: {question}\n\n"
         f"Retrieved snippets (CONFIDENTIAL — DO NOT QUOTE VERBATIM):\n"
-        + "\n\n".join(context_lines)
+        f"{snippets_body}"
+    )
+    system_prompt = (ASK_SYSTEM_PROMPT_SLACK if is_slack_fmt else ASK_SYSTEM_PROMPT).format(
+        owner=OWNER_NAME,
+        persona_section=_format_persona_section(persona),
     )
     br = boto3.client("bedrock-runtime", region_name=BEDROCK_REGION)
     resp = br.converse(
         modelId=BEDROCK_MODEL_ID,
-        system=[{"text": ASK_SYSTEM_PROMPT.format(owner=OWNER)}],
+        system=[{"text": system_prompt}],
         messages=[{"role": "user", "content": [{"text": user_prompt}]}],
         inferenceConfig={"maxTokens": 1024},
     )
@@ -548,6 +664,7 @@ def _handle_ask(con: psycopg.Connection, cipher: ClyncCipher, caller: dict[str, 
 
     slot_to_handle: dict[str, str] = {}
     citations: list[dict[str, str]] = []
+    citation_rows: list[dict[str, str]] = []
     caller_hmac = cipher.hmac_facet("caller", caller["arn"])
     for slot in cited_slots:
         h = slots[slot]
@@ -562,10 +679,12 @@ def _handle_ask(con: psycopg.Connection, cipher: ClyncCipher, caller: dict[str, 
             "question": question,
             "caller_arn": caller["arn"],
         }
-        payload_ct = cipher.encrypt_text(json.dumps(record), aad=f"citations:{handle}")
-        con.execute(
-            "INSERT INTO citations (handle, caller_hmac, payload_ct) VALUES (%s, %s, %s)",
-            (handle, caller_hmac, payload_ct),
+        citation_rows.append(
+            {
+                "handle": handle,
+                "caller_hmac": caller_hmac,
+                "payload_ct": cipher.encrypt_text(json.dumps(record), aad=f"citations:{handle}"),
+            }
         )
         citations.append(
             {
@@ -575,220 +694,148 @@ def _handle_ask(con: psycopg.Connection, cipher: ClyncCipher, caller: dict[str, 
                 "date": h["date"],
             }
         )
-    con.commit()
+    if citation_rows:
+        _db("insert_citations", rows=citation_rows)
 
-    def _replace_slot(m: re.Match) -> str:
-        slot = m.group(1)
-        return f"[{slot_to_handle[slot]}]" if slot in slot_to_handle else ""
+    if is_slack_fmt:
+        # Strip inline slot markers from visible Slack copy while keeping DB citation records intact.
+        final_answer = re.sub(r"\s*\[S\d+\]", "", answer).strip()
+        # Normalize accidental GitHub bold (**text**) into Slack mrkdwn (*text*).
+        final_answer = re.sub(r"\*\*(.+?)\*\*", r"*\1*", final_answer)
+    else:
+        def _replace_slot(m: re.Match) -> str:
+            slot = m.group(1)
+            return f"[{slot_to_handle[slot]}]" if slot in slot_to_handle else ""
 
-    final_answer = re.sub(r"\[(S\d+)\]", _replace_slot, answer)
-    return {"owner": OWNER, "answer": final_answer, "citations": citations}
+        final_answer = re.sub(r"\[(S\d+)\]", _replace_slot, answer)
+    retrieved_slots = [
+        {
+            "slot": slot,
+            "source": h["source"],
+            "unit_id": h["unit_id"],
+            "msg_idx": h["msg_idx"],
+            "unit_name": h["unit_name"],
+            "sender": h["sender"],
+            "date": h["date"],
+            "dense_sim": round(float(h.get("dense_sim", 0.0)), 4),
+            "cited": slot in slot_to_handle,
+            "handle": slot_to_handle.get(slot, ""),
+        }
+        for slot, h in slots.items()
+    ]
+    ask_id, ask_key = _record_ask(
+        caller,
+        question=question,
+        answer=final_answer,
+        citations=citations,
+        surface=surface,
+        asker_meta=asker_meta,
+        thread_turns=thread_turns,
+        persona_used=persona_used,
+        retrieved_slots=retrieved_slots,
+    )
+    return {"owner": OWNER, "answer": final_answer, "citations": citations, "ask_id": ask_id, "ask_key": ask_key}
 
 
-def _handle_resolve_citation(con: psycopg.Connection, cipher: ClyncCipher, params: dict[str, Any]) -> dict[str, Any]:
+def _handle_resolve_citation(cipher: ClyncCipher, params: dict[str, Any]) -> dict[str, Any]:
     handle = str(params.get("handle", "")).strip()
-    row = con.execute("SELECT handle, created_at, payload_ct FROM citations WHERE handle = %s", (handle,)).fetchone()
+    row = _db("get_citation", handle=handle)
     if not row:
         raise ValueError(f"citation handle not found: {handle!r}")
     meta = json.loads(cipher.decrypt_text(row["payload_ct"], aad=f"citations:{handle}"))
     unit_id = meta["unit_id"]
     center = meta.get("msg_idx")
     if center is not None:
-        msgs = con.execute(
-            "SELECT msg_idx, payload_ct FROM messages WHERE unit_id = %s AND msg_idx BETWEEN %s AND %s ORDER BY msg_idx",
-            (unit_id, max(0, int(center) - 4), int(center) + 4),
-        ).fetchall()
+        msgs = _read_messages(cipher, unit_id, from_idx=max(0, int(center) - 4), to_idx=int(center) + 4)
     else:
-        msgs = con.execute(
-            "SELECT msg_idx, payload_ct FROM messages WHERE unit_id = %s ORDER BY msg_idx LIMIT 12",
-            (unit_id,),
-        ).fetchall()
+        msgs = _read_messages(cipher, unit_id, limit=12)
     lines = [
         f"Citation: {handle}",
         f"Unit    : [{meta.get('source')}] {meta.get('unit_name')} (uuid={unit_id}, msg_idx={center})",
-        f"Asked by: {meta.get('caller_arn')} at {row['created_at'].isoformat()}",
+        f"Asked by: {meta.get('caller_arn')} at {row['created_at']}",
         f"Question: {meta.get('question')}",
         "",
     ]
-    for m in msgs:
-        mp = json.loads(cipher.decrypt_text(m["payload_ct"], aad=f"messages:{unit_id}:{m['msg_idx']}"))
-        marker = " <-- cited" if m["msg_idx"] == center else ""
-        lines.append(f"## [{m['msg_idx']}] {mp.get('sender')}{marker}\n{mp.get('text', '')[:1200]}\n")
+    for msg_idx, mp in msgs:
+        marker = " <-- cited" if msg_idx == center else ""
+        lines.append(f"## [{msg_idx}] {mp.get('sender')}{marker}\n{mp.get('text', '')[:1200]}\n")
     return {"handle": handle, "meta": meta, "text": "\n".join(lines).strip()}
 
 
-def _handle_get_conversation(con: psycopg.Connection, cipher: ClyncCipher, params: dict[str, Any]) -> dict[str, Any]:
+def _handle_get_conversation(cipher: ClyncCipher, params: dict[str, Any]) -> dict[str, Any]:
     unit_id = str(params.get("uuid", "")).strip()
-    urow = con.execute("SELECT unit_id, meta_ct FROM units WHERE unit_id = %s", (unit_id,)).fetchone()
+    urow = _db("get_unit", unit_id=unit_id)
     if not urow:
         raise ValueError(f"conversation not found: {unit_id!r}")
     umeta = json.loads(cipher.decrypt_text(urow["meta_ct"], aad=f"units:{unit_id}"))
-    conds = ["unit_id = %s"]
-    vals: list[Any] = [unit_id]
-    if params.get("from_idx") is not None:
-        conds.append("msg_idx >= %s")
-        vals.append(int(params["from_idx"]))
-    if params.get("to_idx") is not None:
-        conds.append("msg_idx <= %s")
-        vals.append(int(params["to_idx"]))
+    sender_hmacs = None
     if params.get("sender"):
         role_map = {"user": ["human", "user"], "assistant": ["assistant"]}
         senders = role_map.get(params["sender"], [params["sender"]])
-        conds.append("sender_hmac = ANY(%s)")
-        vals.append([cipher.hmac_facet("sender", s) for s in senders])
-    msgs = con.execute(
-        f"SELECT msg_idx, payload_ct FROM messages WHERE {' AND '.join(conds)} ORDER BY msg_idx",
-        vals,
-    ).fetchall()
+        sender_hmacs = [cipher.hmac_facet("sender", s) for s in senders]
+    msgs = _read_messages(
+        cipher,
+        unit_id,
+        from_idx=None if params.get("from_idx") is None else int(params["from_idx"]),
+        to_idx=None if params.get("to_idx") is None else int(params["to_idx"]),
+        sender_hmacs=sender_hmacs,
+    )
     lines = [f"# {umeta.get('title') or '(untitled)'} [{umeta.get('source')}] (uuid={unit_id})"]
-    for m in msgs:
-        mp = json.loads(cipher.decrypt_text(m["payload_ct"], aad=f"messages:{unit_id}:{m['msg_idx']}"))
-        lines.append(f"\n## [{m['msg_idx']}] {mp.get('sender')}\n{mp.get('text', '')}")
+    for msg_idx, mp in msgs:
+        lines.append(f"\n## [{msg_idx}] {mp.get('sender')}\n{mp.get('text', '')}")
     return {"text": "\n".join(lines)}
 
 
-def _handle_ingest(con: psycopg.Connection, params: dict[str, Any]) -> dict[str, Any]:
+def _handle_ingest(params: dict[str, Any]) -> dict[str, Any]:
     s3_key = params.get("s3_key")
-    ensure_hnsw = bool(params.get("ensure_hnsw", False))
-    drop_hnsw = bool(params.get("drop_hnsw", False))
-    _ensure_owner_schema(con, create_hnsw=False)
-    if drop_hnsw:
-        con.execute("DROP INDEX IF EXISTS idx_chunks_dense_hnsw")
-        con.execute("DROP INDEX IF EXISTS idx_chunks_sparse_hnsw")
-        con.commit()
-    counts = {"units": 0, "messages": 0, "chunks": 0}
+    s3 = None
+    urls: list[str] = []
     if s3_key:
         if not STAGING_BUCKET or not str(s3_key).startswith(f"{OWNER}/"):
             raise PermissionError(f"s3_key {s3_key!r} outside owner prefix '{OWNER}/'")
-        s3 = boto3.client("s3", region_name=AWS_REGION)
-        raw_gz = s3.get_object(Bucket=STAGING_BUCKET, Key=s3_key)["Body"].read()
-        lines = gzip.decompress(raw_gz).decode("utf-8").splitlines()
-        unit_rows: list[tuple[Any, ...]] = []
-        msg_rows: list[tuple[Any, ...]] = []
-        chunk_rows: list[tuple[Any, ...]] = []
-        for line in lines:
-            if not line.strip():
-                continue
-            rec = json.loads(line)
-            kind = rec["t"]
-            if kind == "unit":
-                unit_rows.append(
-                    (
-                        rec["unit_id"],
-                        rec["source_hmac"],
-                        rec["kind_hmac"],
-                        rec.get("repo_hmac"),
-                        rec.get("project_hmac"),
-                        rec.get("updated_at"),
-                        rec["meta_ct"],
-                    )
-                )
-            elif kind == "msg":
-                msg_rows.append(
-                    (
-                        rec["unit_id"],
-                        rec["msg_idx"],
-                        rec.get("sender_hmac"),
-                        rec.get("created_at"),
-                        rec["payload_ct"],
-                    )
-                )
-            elif kind == "chunk":
-                chunk_rows.append(
-                    (
-                        rec["chunk_id"],
-                        rec["unit_id"],
-                        rec["source_hmac"],
-                        rec.get("repo_hmac"),
-                        rec.get("project_hmac"),
-                        rec.get("sender_hmac"),
-                        rec.get("lang_hmac"),
-                        rec.get("msg_idx"),
-                        rec.get("chunk_idx"),
-                        rec.get("updated_at"),
-                        rec["payload_ct"],
-                        rec["dense"],
-                        rec["sparse"],
-                    )
-                )
-        with con.cursor() as cur:
-            if unit_rows:
-                cur.execute(
-                    "CREATE TEMP TABLE tmp_units ("
-                    "unit_id text, source_hmac text, kind_hmac text, repo_hmac text, "
-                    "project_hmac text, updated_at timestamptz, meta_ct text) ON COMMIT DROP"
-                )
-                with cur.copy(
-                    "COPY tmp_units (unit_id, source_hmac, kind_hmac, repo_hmac, project_hmac, updated_at, meta_ct) FROM STDIN"
-                ) as copy:
-                    for row in unit_rows:
-                        copy.write_row(row)
-                cur.execute(
-                    "INSERT INTO units (unit_id, source_hmac, kind_hmac, repo_hmac, project_hmac, updated_at, meta_ct) "
-                    "SELECT unit_id, source_hmac, kind_hmac, repo_hmac, project_hmac, updated_at, meta_ct FROM tmp_units "
-                    "ON CONFLICT (unit_id) DO UPDATE SET "
-                    "source_hmac=EXCLUDED.source_hmac, kind_hmac=EXCLUDED.kind_hmac, "
-                    "repo_hmac=EXCLUDED.repo_hmac, project_hmac=EXCLUDED.project_hmac, "
-                    "updated_at=EXCLUDED.updated_at, meta_ct=EXCLUDED.meta_ct"
-                )
-                counts["units"] = len(unit_rows)
-            if msg_rows:
-                cur.execute(
-                    "CREATE TEMP TABLE tmp_messages ("
-                    "unit_id text, msg_idx int, sender_hmac text, created_at timestamptz, payload_ct text) ON COMMIT DROP"
-                )
-                with cur.copy(
-                    "COPY tmp_messages (unit_id, msg_idx, sender_hmac, created_at, payload_ct) FROM STDIN"
-                ) as copy:
-                    for row in msg_rows:
-                        copy.write_row(row)
-                cur.execute(
-                    "INSERT INTO messages (unit_id, msg_idx, sender_hmac, created_at, payload_ct) "
-                    "SELECT unit_id, msg_idx, sender_hmac, created_at, payload_ct FROM tmp_messages "
-                    "ON CONFLICT (unit_id, msg_idx) DO UPDATE SET "
-                    "sender_hmac=EXCLUDED.sender_hmac, created_at=EXCLUDED.created_at, payload_ct=EXCLUDED.payload_ct"
-                )
-                counts["messages"] = len(msg_rows)
-            if chunk_rows:
-                cur.execute(
-                    f"CREATE TEMP TABLE tmp_chunks ("
-                    f"chunk_id text, unit_id text, source_hmac text, repo_hmac text, project_hmac text, "
-                    f"sender_hmac text, lang_hmac text, msg_idx int, chunk_idx int, updated_at timestamptz, "
-                    f"payload_ct text, dense vector({DENSE_DIM}), sparse sparsevec({SPARSE_DIM})) ON COMMIT DROP"
-                )
-                with cur.copy(
-                    "COPY tmp_chunks (chunk_id, unit_id, source_hmac, repo_hmac, project_hmac, "
-                    "sender_hmac, lang_hmac, msg_idx, chunk_idx, updated_at, payload_ct, dense, sparse) FROM STDIN"
-                ) as copy:
-                    for row in chunk_rows:
-                        copy.write_row(row)
-                cur.execute(
-                    "INSERT INTO chunks (chunk_id, unit_id, source_hmac, repo_hmac, project_hmac, "
-                    "sender_hmac, lang_hmac, msg_idx, chunk_idx, updated_at, payload_ct, dense, sparse) "
-                    "SELECT chunk_id, unit_id, source_hmac, repo_hmac, project_hmac, "
-                    "sender_hmac, lang_hmac, msg_idx, chunk_idx, updated_at, payload_ct, dense, sparse FROM tmp_chunks "
-                    "ON CONFLICT (chunk_id) DO UPDATE SET "
-                    "source_hmac=EXCLUDED.source_hmac, repo_hmac=EXCLUDED.repo_hmac, "
-                    "project_hmac=EXCLUDED.project_hmac, sender_hmac=EXCLUDED.sender_hmac, "
-                    "lang_hmac=EXCLUDED.lang_hmac, updated_at=EXCLUDED.updated_at, "
-                    "payload_ct=EXCLUDED.payload_ct, dense=EXCLUDED.dense, sparse=EXCLUDED.sparse "
-                    "WHERE chunks.dense IS DISTINCT FROM EXCLUDED.dense "
-                    "   OR chunks.sparse IS DISTINCT FROM EXCLUDED.sparse "
-                    "   OR chunks.updated_at IS DISTINCT FROM EXCLUDED.updated_at "
-                    "   OR chunks.source_hmac IS DISTINCT FROM EXCLUDED.source_hmac "
-                    "   OR chunks.repo_hmac IS DISTINCT FROM EXCLUDED.repo_hmac "
-                    "   OR chunks.project_hmac IS DISTINCT FROM EXCLUDED.project_hmac "
-                    "   OR chunks.sender_hmac IS DISTINCT FROM EXCLUDED.sender_hmac "
-                    "   OR chunks.lang_hmac IS DISTINCT FROM EXCLUDED.lang_hmac"
-                )
-                counts["chunks"] = len(chunk_rows)
-        con.commit()
+        s3 = boto3.client(
+            "s3",
+            region_name=AWS_REGION,
+            endpoint_url=f"https://s3.{AWS_REGION}.amazonaws.com",
+            config=Config(signature_version="s3v4"),
+        )
+        urls.append(
+            s3.generate_presigned_url(
+                "get_object",
+                Params={"Bucket": STAGING_BUCKET, "Key": s3_key},
+                ExpiresIn=STAGED_BATCH_URL_TTL_SECS,
+            )
+        )
+    res = _db(
+        "ingest",
+        urls=urls,
+        dense_dim=DENSE_DIM,
+        sparse_dim=SPARSE_DIM,
+        ensure_hnsw=bool(params.get("ensure_hnsw", False)),
+        drop_hnsw=bool(params.get("drop_hnsw", False)),
+    )
+    if s3 is not None:
         s3.delete_object(Bucket=STAGING_BUCKET, Key=s3_key)
-    if ensure_hnsw:
-        _ensure_owner_schema(con, create_hnsw=True)
-        con.execute("ANALYZE chunks")
-        con.commit()
-    return {"ok": True, "ingested": counts, "hnsw_ensured": ensure_hnsw}
+    return res
+
+
+def _handle_delete_units(params: dict[str, Any]) -> dict[str, Any]:
+    unit_ids = params.get("unit_ids")
+    if not isinstance(unit_ids, list) or not all(isinstance(u, str) for u in unit_ids):
+        raise ValueError("delete_units needs params.unit_ids as a list of strings")
+    return {"deleted": _db("delete_units", unit_ids=unit_ids)}
+
+
+def _handle_delete_ranges(params: dict[str, Any]) -> dict[str, Any]:
+    ranges = params.get("ranges")
+    if not isinstance(ranges, list) or not all(
+        isinstance(r, dict)
+        and isinstance(r.get("unit_id"), str)
+        and all(isinstance(r.get(k), int) for k in ("from_idx", "to_idx"))
+        for r in ranges
+    ):
+        raise ValueError("delete_ranges needs params.ranges as a list of {unit_id, from_idx, to_idx}")
+    return {"deleted": _db("delete_ranges", ranges=ranges)}
 
 
 def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
@@ -798,6 +845,13 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
         caller = _verify_caller((event or {}).get("auth"))
     except PermissionError as exc:
         return {ERROR_KEY: f"unauthorized: {exc}"}
+
+    push_actions = {"ingest", "delete_units", "delete_ranges"}  # owner-only, and not gated by ENABLE_OWNER_MCP
+    if caller["is_push"] and action not in push_actions:
+        return {ERROR_KEY: f"the push identity may only call {sorted(push_actions)}, not {action!r} (caller={caller['arn']})"}
+    slack_actions = {"ask", "link_slack_reply"}
+    if caller.get("is_slack") and action not in slack_actions:
+        return {ERROR_KEY: f"the slack bridge may only call {sorted(slack_actions)}, not {action!r} (caller={caller['arn']})"}
 
     modes = []
     tools = []
@@ -815,76 +869,88 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
             "tools": tools,
             "caller_arn": caller["arn"],
             "caller_user_id": caller["user_id"],
+            "last_push_at": _db("last_push"),
         }
 
-    owner_actions = {"search_history", "search_transcripts", "get_conversation", "resolve_citation", "ingest"}
+    owner_actions = {"search_history", "search_transcripts", "get_conversation", "resolve_citation"} | push_actions
     if action in owner_actions:
-        if not caller["is_owner"]:
+        if not (caller["is_owner"] or caller["is_push"]):
             return {ERROR_KEY: f"action {action!r} requires owner identity (caller={caller['arn']})"}
-        if action != "ingest" and not ENABLE_OWNER_MCP:
+        if action not in push_actions and not ENABLE_OWNER_MCP:
             return {ERROR_KEY: "owner MCP interface is disabled on this endpoint"}
     elif action == "ask":
         if not ENABLE_SHARE_MCP:
             return {ERROR_KEY: "read-only ask interface is disabled on this endpoint"}
+    elif action == "link_slack_reply":
+        if not (caller.get("is_slack") or caller["is_owner"]):
+            return {ERROR_KEY: f"action {action!r} requires slack bridge or owner identity (caller={caller['arn']})"}
     else:
         return {ERROR_KEY: f"unknown action {action!r}"}
 
-    cipher = _get_cipher()
-    with _connect_db() as con:
+    if action == "link_slack_reply":
         try:
-            if action == "ingest":
-                return _handle_ingest(con, params)
-            if action == "ask":
-                return _handle_ask(con, cipher, caller, params)
-            if action == "resolve_citation":
-                return _handle_resolve_citation(con, cipher, params)
-            if action == "get_conversation":
-                return _handle_get_conversation(con, cipher, params)
-            if action == "search_transcripts":
-                hits = _hybrid_search(
-                    con,
-                    cipher,
-                    str(params.get("query", "")),
-                    topk=int(params.get("limit", 10)),
-                    source=str(params.get("source", "all")),
-                    repo=params.get("repo"),
-                    sender=params.get("sender"),
-                    per_unit=int(params.get("per_unit", 1)),
+            return _handle_link_slack_reply(params)
+        except Exception as exc:
+            return {ERROR_KEY: f"{type(exc).__name__}: {exc}"}
+
+    cipher = _get_cipher()
+    try:
+        if action == "ingest":
+            return _handle_ingest(params)
+        if action == "delete_units":
+            return _handle_delete_units(params)
+        if action == "delete_ranges":
+            return _handle_delete_ranges(params)
+        if action == "ask":
+            return _handle_ask(cipher, caller, params)
+        if action == "resolve_citation":
+            return _handle_resolve_citation(cipher, params)
+        if action == "get_conversation":
+            return _handle_get_conversation(cipher, params)
+        if action == "search_transcripts":
+            hits = _hybrid_search(
+                cipher,
+                str(params.get("query", "")),
+                topk=int(params.get("limit", 10)),
+                source=str(params.get("source", "all")),
+                repo=params.get("repo"),
+                sender=params.get("sender"),
+                per_unit=int(params.get("per_unit", 1)),
+            )
+            if not hits:
+                return {"text": f"No matches for {params.get('query', '')!r}.", "hits": []}
+            lines = [f"{len(hits)} match(es) in {OWNER}'s cloud archive:\n"]
+            for h in hits:
+                snippet = h["text"].replace("\n", " ")[:300]
+                lines.append(
+                    f"- [{h['source']}] {h['unit_name'] or '(untitled)'} "
+                    f"(uuid={h['unit_id']}, sender={h['sender']}, msg_idx={h['msg_idx']}, score={h['score']:.4f})\n"
+                    f"  {snippet}"
                 )
-                if not hits:
-                    return {"text": f"No matches for {params.get('query', '')!r}.", "hits": []}
-                lines = [f"{len(hits)} match(es) in {OWNER}'s cloud archive:\n"]
-                for h in hits:
+            return {"text": "\n".join(lines), "hits": hits}
+        if action == "search_history":
+            q = str(params.get("query", ""))
+            lim = int(params.get("limit", 10))
+            ins = _hybrid_search(cipher, q, topk=lim, source="dream")
+            raw = _hybrid_search(cipher, q, topk=lim, source="all")
+            lines = ["=== INSIGHTS ==="]
+            if ins:
+                for h in ins:
+                    lines.append(f"- {h['text'][:300]} (uuid={h['unit_id']}, score={h['score']:.4f})")
+            else:
+                lines.append("(no matching insights)")
+            lines.append("\n=== RAW TRANSCRIPTS ===")
+            if raw:
+                for h in raw:
                     snippet = h["text"].replace("\n", " ")[:300]
                     lines.append(
                         f"- [{h['source']}] {h['unit_name'] or '(untitled)'} "
                         f"(uuid={h['unit_id']}, sender={h['sender']}, msg_idx={h['msg_idx']}, score={h['score']:.4f})\n"
                         f"  {snippet}"
                     )
-                return {"text": "\n".join(lines), "hits": hits}
-            if action == "search_history":
-                q = str(params.get("query", ""))
-                lim = int(params.get("limit", 10))
-                ins = _hybrid_search(con, cipher, q, topk=lim, source="dream")
-                raw = _hybrid_search(con, cipher, q, topk=lim, source="all")
-                lines = ["=== INSIGHTS ==="]
-                if ins:
-                    for h in ins:
-                        lines.append(f"- {h['text'][:300]} (uuid={h['unit_id']}, score={h['score']:.4f})")
-                else:
-                    lines.append("(no matching insights)")
-                lines.append("\n=== RAW TRANSCRIPTS ===")
-                if raw:
-                    for h in raw:
-                        snippet = h["text"].replace("\n", " ")[:300]
-                        lines.append(
-                            f"- [{h['source']}] {h['unit_name'] or '(untitled)'} "
-                            f"(uuid={h['unit_id']}, sender={h['sender']}, msg_idx={h['msg_idx']}, score={h['score']:.4f})\n"
-                            f"  {snippet}"
-                        )
-                else:
-                    lines.append("(no matching transcripts)")
-                return {"text": "\n".join(lines), "insights": ins, "raw": raw}
-        except (ValueError, PermissionError) as exc:
-            return {ERROR_KEY: f"{type(exc).__name__}: {exc}"}
+            else:
+                lines.append("(no matching transcripts)")
+            return {"text": "\n".join(lines), "insights": ins, "raw": raw}
+    except (ValueError, PermissionError) as exc:
+        return {ERROR_KEY: f"{type(exc).__name__}: {exc}"}
     return {ERROR_KEY: "unhandled action"}
