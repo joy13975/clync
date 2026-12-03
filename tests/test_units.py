@@ -119,15 +119,15 @@ def test_validate_facets_rejects_source_mismatch():
 
 def test_validate_facets_covers_every_facet_the_where_builder_knows():
     """The regression: `session` reached the WHERE builder but not the
-    hand-enumerated guard, so source='dream' + session=... (and claude_ai +
-    session=...) validated fine and then ANDed an unsatisfiable predicate —
-    a silent, confident empty result. The guard and the builder now read ONE
-    registry, so every registered facet is guarded for every source."""
+    hand-enumerated guard, so source='dream' + session=... validated fine and
+    then ANDed an unsatisfiable predicate — a silent, confident empty result.
+    The guard and the builder now read ONE registry, so every registered facet
+    is guarded for every source, while `session` matches unit_id/title across
+    all raw sources."""
     with pytest.raises(ValueError, match="session"):
         search._validate_facets("dream", _facets(session="clync-main"))
-    with pytest.raises(ValueError, match="session"):
-        search._validate_facets("claude_ai", _facets(session="clync-main"))
-    search._validate_facets("claude_code", _facets(session="clync-main"))
+    for src in clync.RAW_SOURCES:
+        search._validate_facets(src, _facets(session="unit-1"))
 
 
 def test_an_unregistered_facet_fails_loud_in_guard_and_builder():
@@ -203,3 +203,46 @@ def test_cookie_lookup_excludes_lookalike_domains(tmp_path, monkeypatch, host, r
     cookies = reader('Test profile')
     assert cookies[auth_name] == 'sk-ant-sid-legitimate'
     assert cookies['cf_clearance'] == 'legitimate-clearance'
+
+
+def test_missing_profile_error_lists_available_chrome_profiles(tmp_path, monkeypatch):
+    import json
+    (tmp_path / "Local State").write_text(json.dumps({
+        "profile": {"info_cache": {
+            "Profile 1": {"name": "AliceWork"},
+            "Profile 2": {"name": "BobPersonal"},
+        }}
+    }))
+    monkeypatch.setattr(clync, "CHROME_DIR", tmp_path)
+    args = types.SimpleNamespace(chatgpt_profile=None)
+    with pytest.raises(RuntimeError) as exc:
+        clync._require_chatgpt_profile(args)
+    msg = str(exc.value)
+    assert "AliceWork" in msg and "BobPersonal" in msg
+
+
+def test_whoami_supports_chatgpt_profile(monkeypatch, capsys):
+    import chatgpt
+
+    monkeypatch.setattr(clync, "read_chatgpt_cookies", lambda p: {"tok": p})
+    monkeypatch.setattr(
+        chatgpt, "ChatGPTClient",
+        lambda cookies, profile: types.SimpleNamespace(
+            account_email=lambda: f"{profile.lower()}@example.com"),
+    )
+    args = types.SimpleNamespace(claude_profile=None, chatgpt_profile="AliceChat", org=None)
+    assert clync.cmd_whoami(args) == 0
+    out = capsys.readouterr().out
+    assert "AliceChat" in out and "alicechat@example.com" in out
+
+
+def test_whoami_with_no_profile_fails_loud(tmp_path, monkeypatch):
+    import json
+    (tmp_path / "Local State").write_text(json.dumps({
+        "profile": {"info_cache": {"Default": {"name": "AliceWork"}}}
+    }))
+    monkeypatch.setattr(clync, "CHROME_DIR", tmp_path)
+    args = types.SimpleNamespace(claude_profile=None, chatgpt_profile=None, org=None)
+    with pytest.raises(RuntimeError) as exc:
+        clync.cmd_whoami(args)
+    assert "AliceWork" in str(exc.value)

@@ -171,7 +171,7 @@ def search_transcripts(
       units are returned only when asked for by name (prefer `search_insights`).
     claude.ai and ChatGPT facets: project (a project name/uuid, or "any" = in some project,
       "none" = not in a project), model.
-    Local-session facets: repo, model, session (name or clync unit id).
+    Local-session facets: repo, model; session (title or clync unit id) works on any raw source.
     worktree: Claude Code/Codex only; branch: Claude Code only.
     sender: "user" or "assistant" — WHOSE words the hit must be. The corpus is
       overwhelmingly the assistant's, so a question about what the USER said,

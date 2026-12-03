@@ -506,7 +506,7 @@ FACET_SOURCES = {
     "repo": frozenset({"claude_code", "codex_cli", "opencode", "pi"}),
     "worktree": frozenset({"claude_code", "codex_cli"}),
     "branch": frozenset({"claude_code"}),
-    "session": frozenset({"claude_code", "codex_cli", "opencode", "pi"}),
+    "session": frozenset(RAW_SOURCES),
     "project": frozenset({"claude_ai", "chatgpt", "artiport"}),
     "model": frozenset({"claude_ai", "claude_code", "codex_cli", "chatgpt", "opencode", "pi"}),
     "sender": frozenset(RAW_SOURCES),
