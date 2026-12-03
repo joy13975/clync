@@ -76,6 +76,12 @@ class Client:
             query = {"limit": "100", "cursor": cursor}
 
 
+def require_v2(version) -> str:
+    if not isinstance(version, str) or version.split(".")[0] != "2":
+        raise ValueError(f"OpenCode v2 required, got {version}")
+    return version
+
+
 def _validate_info(info: dict) -> None:
     if not isinstance(info["id"], str) or not re.fullmatch(r"ses_[A-Za-z0-9_]+", info["id"]):
         raise ValueError("Invalid OpenCode session identity")
@@ -170,9 +176,7 @@ def parse_session(exported: dict, repo: str | None) -> CCSession | None:
 
 def ingest(full: bool = False) -> dict:
     client = Client()
-    version = client.get("/api/info")["version"]
-    if version.split(".")[0] != "2":
-        raise ValueError(f"OpenCode v2 required, got {version}")
+    require_v2(client.get("/api/info")["version"])
     inventory = client.inventory()
     projects = {p["id"]: Path(p["canonical"]).name
                 for p in client.get("/api/project?archived=true")}

@@ -189,12 +189,23 @@ def test_titles_scope_children_sender_and_ranking(store):
     assert store.requests == []
 
 
+@pytest.mark.parametrize("version", ["2.2.6", "2.3.0", "2.4.3"])
+def test_native_search_accepts_any_v2_with_matching_schema(store, version):
+    store.info["version"] = version
+    sid = store.session()
+    store.message(sid, "msg_user", "zinnia", kind="user")
+    result = live_search.search_sessions("zinnia", source="opencode", exact=True)
+    assert result["coverage"]["opencode"]["status"] == live_search.COMPLETE
+    assert [h["session_id"] for h in result["hits"]] == [sid]
+    assert store.requests == []
+
+
 @pytest.mark.parametrize("failure", ["version", "remote", "identity", "schema"])
 def test_unverified_native_source_reports_unavailable_without_api_fallback(store, monkeypatch, failure):
     sid = store.session()
     store.message(sid, "msg_user", "zinnia", kind="user")
     if failure == "version":
-        store.info["version"] = "2.3.0"
+        store.info["version"] = "3.0.0"
     elif failure == "remote":
         store.info["hostname"] = "different-host"
     elif failure == "identity":
