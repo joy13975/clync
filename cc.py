@@ -96,6 +96,25 @@ def _user_sender(ev: dict) -> str:
     return kind or NO_ORIGIN_SENDER
 
 
+def queued_command_text(ev: dict) -> str | None:
+    """Human prompt text from a `queued_command` attachment, or None."""
+    if ev.get("type") != "attachment":
+        return None
+    att = ev.get("attachment")
+    if not isinstance(att, dict) or att.get("type") != "queued_command":
+        return None
+    if _user_sender(att) != HUMAN_SENDER:
+        return None
+    prompt = att.get("prompt")
+    if isinstance(prompt, str):
+        return prompt.strip() or None
+    if isinstance(prompt, list):
+        parts = [b["text"] for b in prompt
+                 if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)]
+        return "\n".join(parts).strip() or None
+    return None
+
+
 @dataclass
 class CCMessage:
     msg_id: str                # source event uuid (unique within its unit)
@@ -349,6 +368,10 @@ def _clean_event(ev: dict, tool_names: dict[str, str]
         return ((ASSISTANT_SENDER, "+".join(dict.fromkeys(details)), body, None)
                 if body else None)
 
+    if etype == "attachment":
+        txt = queued_command_text(ev)
+        return (HUMAN_SENDER, "queued_command", txt, None) if txt else None
+
     return None
 
 
@@ -435,7 +458,7 @@ def parse_session(path: Path) -> CCSession | None:
     messages: list[CCMessage] = []
     timestamps: list[str] = []
     for ev in events:
-        if ev.get("type") not in ("user", "assistant"):
+        if ev.get("type") not in ("user", "assistant", "attachment"):
             continue
         cleaned = _clean_event(ev, tool_names)
         if not cleaned:

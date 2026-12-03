@@ -30,7 +30,8 @@ def searchable_record(source: str, raw: bytes, include_tools: bool) -> bool:
         return True
     if source == "claude_code":
         if include_tools:
-            return _CONVERSATION_TYPE.search(raw) is not None
+            return (_CONVERSATION_TYPE.search(raw) is not None
+                    or _HUMAN_ORIGIN.search(raw) is not None)
         return ((_ASSISTANT_TYPE.search(raw) is not None and _TEXT_TYPE.search(raw) is not None)
                 or _HUMAN_ORIGIN.search(raw) is not None or b'"toolUseResult"' in raw)
     return (_RESPONSE_TYPE.search(raw) is not None and
@@ -182,6 +183,10 @@ def records(session: Session, event: dict, at: str, include_tools: bool) -> list
                 elif include_tools and block.get("type") == "tool_result":
                     result.append(Record(at, "tool", cc._tool_result_body(block),
                                          "tool_result", timestamp))
+    elif kind == "attachment":
+        text = cc.queued_command_text(event)
+        if text:
+            return [Record(at, cc.HUMAN_SENDER, text, created_at=timestamp)]
     elif kind == "assistant" and isinstance(content, list):
         texts = [b["text"] for b in content if b.get("type") == "text" and b.get("text")]
         if texts:

@@ -164,3 +164,41 @@ def test_tools_attribution_question_answers_and_same_record_read(native_roots):
     assert "Begonia pot repaired" in "\n".join(r["text"] for r in read["records"])
     with pytest.raises(ValueError):
         live_search.read_session(hit["reference"], hit["anchor"])
+
+
+def test_live_claude_code_finds_human_queued_commands_only(native_roots):
+    root, _ = native_roots
+    path = write_cc(root, "queued", ["Initial orchard check"])
+    extra = [
+        {"type": "attachment", "uuid": "q-str", "renderedRole": "system",
+         "attachment": {"type": "queued_command", "origin": {"kind": "human"},
+                        "prompt": "Persimmon trellis spacing is 40cm"}},
+        {"type": "attachment", "uuid": "q-list", "renderedRole": "system",
+         "attachment": {"type": "queued_command", "origin": {"kind": "human"},
+                        "prompt": [{"type": "text", "text": "Mulberry mulch depth 5cm"},
+                                   {"type": "image", "source": {"type": "base64", "data": "x"}}]}},
+        {"type": "attachment", "uuid": "q-task", "renderedRole": "system",
+         "attachment": {"type": "queued_command", "origin": {"kind": "task-notification"},
+                        "prompt": "Forbidden quince notice"}},
+        {"type": "attachment", "uuid": "q-peer", "renderedRole": "system",
+         "attachment": {"type": "queued_command", "origin": {"kind": "peer"},
+                        "prompt": "Forbidden medlar peer"}},
+    ]
+    with path.open("a") as out:
+        for ev in extra:
+            out.write(json.dumps(ev) + "\n")
+
+    for include_tools in (False, True):
+        hit, = live_search.search_sessions(
+            "persimmon trellis", source="claude_code", sender="user",
+            include_tools=include_tools)["hits"]
+        assert "Persimmon trellis spacing" in hit["text"]
+        read = live_search.read_session(hit["reference"], hit["anchor"], context=0,
+                                        include_tools=include_tools)
+        assert "Persimmon trellis spacing" in read["records"][0]["text"]
+
+    hit_list, = live_search.search_sessions(
+        "mulberry mulch", source="claude_code", sender="user")["hits"]
+    assert "Mulberry mulch depth" in hit_list["text"]
+    assert not live_search.search_sessions("quince", source="claude_code")["hits"]
+    assert not live_search.search_sessions("medlar", source="claude_code")["hits"]
