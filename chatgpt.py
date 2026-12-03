@@ -196,6 +196,8 @@ class ChatGPTClient:
 
     def iter_conversations(self):
         conversations = {c["id"]: c for c in self._iter_general_conversations()}
+        for conv in self._iter_general_conversations(archived=True):
+            conversations.setdefault(conv["id"], conv)
         for item in self._iter_cursor_pages(
                 "/gizmos/snorlax/sidebar",
                 conversations_per_gizmo=0, owned_only="false", limit=20):
@@ -223,13 +225,14 @@ class ChatGPTClient:
             seen.add(cursor)
             params["cursor"] = cursor
 
-    def _iter_general_conversations(self):
+    def _iter_general_conversations(self, *, archived: bool = False):
         tok = self._access_token()
         offset = 0
+        extra = "&is_archived=true" if archived else ""
         while True:
             j = self._request(
                 f"{CHATGPT_HOST}/backend-api/conversations"
-                f"?offset={offset}&limit={_LIST_PAGE}&order=updated",
+                f"?offset={offset}&limit={_LIST_PAGE}&order=updated{extra}",
                 bearer=tok).json()
             items = j["items"]
             if not isinstance(items, list):
