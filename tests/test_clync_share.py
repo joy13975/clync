@@ -1096,9 +1096,9 @@ def test_ask_tool_loop_uses_recent_activity_read_episode_noise_filter_and_cap(mo
         if op == store.recent_chunks.__name__:
             chunks = [
                 ("c-noise-1", "u1", 1, "claude_code", "[proj-a] Session A", "user", "[proj-a] Session A | user: /take-it-away", "2026-12-01"),
-                ("c-noise-2", "u1", 2, "claude_code", "[proj-a] Session A", "user", "[proj-a] Session A | user: continue", "2026-12-01"),
+                ("c-noise-2", "u1", 2, "claude_code", "[proj-a] Session A", "user", "[proj-a] Session A: continue", "2026-12-01"),
                 ("c-real", "u1", 5, "claude_code", "[proj-a] Migration policy", "user",
-                 "[proj-a] Migration policy | user: Keep schema migrations out of app code and gate rollout on QA p95.", "2026-12-01"),
+                 "[proj-a] Migration policy: Keep schema migrations out of app code and gate rollout on QA p95.", "2026-12-01"),
             ]
             return [
                 {
@@ -1209,7 +1209,7 @@ def test_ask_tool_loop_uses_recent_activity_read_episode_noise_filter_and_cap(mo
     recent_out = t1_results[0]["toolResult"]["content"][0]["text"]
     search_out = t1_results[1]["toolResult"]["content"][0]["text"]
     assert "[S1]" in recent_out and "Migration policy" in recent_out
-    assert "/take-it-away" not in recent_out
+    assert "/take-it-away" not in recent_out and "Session A: continue" not in recent_out
     assert "c-weak" not in search_out and "Unrelated low similarity" not in search_out
     # Turn 3 received read_episode surrounding turns.
     ep_out = converse_calls[2]["messages"][-1]["content"][0]["toolResult"]["content"][0]["text"]
