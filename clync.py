@@ -209,8 +209,7 @@ def resolve_profile_dir(display_name: str) -> Path:
     cache = _chrome_profile_cache()
     matches = [d for d, info in cache.items() if info.get("name") == display_name]
     if not matches:
-        names = sorted(info["name"] for info in cache.values() if info.get("name"))
-        raise RuntimeError(f"No Chrome profile named {display_name!r}. Available: {names}")
+        raise RuntimeError(f"No Chrome profile named {display_name!r}. Available: {list_chrome_profiles()}")
     if len(matches) > 1:
         raise RuntimeError(f"Multiple profiles named {display_name!r}: {matches}")
     return CHROME_DIR / matches[0]
@@ -1398,8 +1397,8 @@ def _require_chatgpt_profile(args) -> str:
 
 
 def cmd_whoami(args) -> int:
-    claude_profile = getattr(args, "claude_profile", None)
-    chatgpt_profile = getattr(args, "chatgpt_profile", None)
+    claude_profile = args.claude_profile
+    chatgpt_profile = args.chatgpt_profile
     if not claude_profile and not chatgpt_profile:
         raise RuntimeError(
             f"No Chrome profile given. Pass --claude-profile NAME (or set ${CLAUDE_PROFILE_ENV}) "

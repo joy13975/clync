@@ -431,8 +431,6 @@ def build_index(full: bool = False) -> dict:
             c for c in chunks if c["chunk_id"] not in stored
             or stored[c["chunk_id"]][0] != c["text"]]
         dropped = set(stored) - {c["chunk_id"] for c in chunks}
-        # Refresh message-derived metadata (`sender`/`msg_idx`/`created_at`) in place
-        # when chunk text is unchanged, so relabels and renumbers never re-embed.
         reposition = [] if full else [
             c for c in chunks if c["chunk_id"] in stored
             and stored[c["chunk_id"]][0] == c["text"]

@@ -96,12 +96,15 @@ def _user_sender(ev: dict) -> str:
     return kind or NO_ORIGIN_SENDER
 
 
+_QUEUED_COMMAND = "queued_command"
+
+
 def queued_command_text(ev: dict) -> str | None:
     """Human prompt text from a `queued_command` attachment, or None."""
     if ev.get("type") != "attachment":
         return None
     att = ev.get("attachment")
-    if not isinstance(att, dict) or att.get("type") != "queued_command":
+    if not isinstance(att, dict) or att.get("type") != _QUEUED_COMMAND:
         return None
     if _user_sender(att) != HUMAN_SENDER:
         return None
@@ -303,7 +306,7 @@ def _render_tool_result(block: dict, tool_name: str | None, ev: dict) -> str:
 
 def _clean_event(ev: dict, tool_names: dict[str, str]
                  ) -> tuple[str, str, str, str | None] | None:
-    """Render one user/assistant event to
+    """Render one user/assistant/attachment event to
     (sender, role_detail, display_text, embed_override), or None if it carries no
     signal. `tool_names` maps tool_use_id -> tool name for the whole session (so a
     tool_result knows which tool produced it). `embed_override` is None unless the
@@ -370,7 +373,7 @@ def _clean_event(ev: dict, tool_names: dict[str, str]
 
     if etype == "attachment":
         txt = queued_command_text(ev)
-        return (HUMAN_SENDER, "queued_command", txt, None) if txt else None
+        return (HUMAN_SENDER, _QUEUED_COMMAND, txt, None) if txt else None
 
     return None
 

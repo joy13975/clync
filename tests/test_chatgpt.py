@@ -543,12 +543,12 @@ def _project_client(monkeypatch, pages, pairs):
         parsed = urlsplit(url)
         query = parse_qs(parsed.query)
         page = query.get('cursor', query.get('offset', [None]))[0]
-        archived = query.get('is_archived', ['false'])[0] == 'true'
+        is_archived = query.get('is_archived', [None])[0]
         path = parsed.path.removeprefix('/backend-api')
-        if archived:
-            path = f'{path}?is_archived=true'
+        if is_archived is not None:
+            path = f'{path}?is_archived={is_archived}'
         key = (path, None if page == '0' else page)
-        if archived and key not in pages:
+        if is_archived is not None and key not in pages:
             return _FakeResp(200, json.dumps({'items': [], 'total': 0}))
         response = pages[key]
         if isinstance(response, Exception):

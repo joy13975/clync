@@ -1538,14 +1538,10 @@ def test_slack_trace_o1_index_fallback_and_citation_resolution(tmp_path, monkeyp
         persona_used=True,
         retrieved_slots=[{"slot": "S1", "source": "claude_code", "unit_id": "u1", "msg_idx": 4, "unit_name": "arch", "sender": "user", "date": "2026-11-30", "dense_sim": 0.91, "cited": True, "handle": "clync-alice-abc123"}],
     )
-    assert f"asks/by-slack/C12345/{r_ts}.json" in objects
-    assert f"asks/by-slack/C12345/{q_ts}.json" in objects
-
     # Fallback reply_ts linking works and rejects path traversal.
     handler._handle_link_slack_reply(
         {"ask_key": ask_key, "ask_id": ask_id, "channel_id": "C12345", "reply_ts": link_ts}
     )
-    assert f"asks/by-slack/C12345/{link_ts}.json" in objects
     with pytest.raises(ValueError):
         handler._handle_link_slack_reply(
             {"ask_key": "../secret.json", "ask_id": ask_id, "channel_id": "C12345", "reply_ts": link_ts}
@@ -1581,9 +1577,13 @@ def test_slack_trace_o1_index_fallback_and_citation_resolution(tmp_path, monkeyp
     assert traced["record"]["id"] == ask_id
     assert traced["record"]["persona_used"] is True
     assert traced["resolved_citations"][0]["text"] == "Resolved transcript excerpt"
+    link_permalink = f"https://example.slack.com/archives/C12345/p{link_ts.replace('.', '')}"
+    assert deploy.trace_slack_link(link_permalink, owner="alice", resolve_citations=False)["record"]["id"] == ask_id
 
     # Deleting the by-slack pointers exercises the pre-index date-scan fallback.
-    for k in [k for k in objects if k.startswith("asks/by-slack/")]:
+    index_keys = [k for k in objects if k.startswith(f"{handler.SLACK_INDEX_PREFIX}/")]
+    assert len(index_keys) == 3
+    for k in index_keys:
         del objects[k]
     fallback = deploy.trace_slack_link(permalink, owner="alice", resolve_citations=False)
     assert fallback["record"]["id"] == ask_id

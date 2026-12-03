@@ -433,7 +433,7 @@ def _decrypt_chunk_row(cipher: ClyncCipher, row: dict[str, Any]) -> dict[str, An
     }
 
 
-def _is_meta_noise(text: str, unit_name: str = "") -> bool:
+def _is_meta_noise(text: str, unit_name: str) -> bool:
     """True for bare CLI/harness control turns that carry no substantive engineering signal."""
     body = text
     if unit_name and body.startswith(f"{unit_name}: "):
@@ -509,7 +509,7 @@ def _recent_chunks(
     out: list[dict[str, Any]] = []
     for r in rows:
         item = _decrypt_chunk_row(cipher, r)
-        if _is_meta_noise(item["text"], item.get("unit_name") or ""):
+        if _is_meta_noise(item["text"], item["unit_name"]):
             continue
         out.append(item)
         if len(out) >= limit:
@@ -840,7 +840,7 @@ def _execute_ask_tool(
             h
             for h in raw
             if float(h.get("dense_sim", 0.0)) >= min_sim and (
-                source == "dream" or not _is_meta_noise(h["text"], h.get("unit_name") or "")
+                source == "dream" or not _is_meta_noise(h["text"], h["unit_name"])
             )
         ]
         if not kept:
