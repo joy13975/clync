@@ -138,7 +138,7 @@ count too: pasted-file text is indexed.
    - `source`: `"all"` (default) | `"claude_ai"` | `"chatgpt"` | `"claude_code"` |
       `"codex_cli"` | `"opencode"` | `"pi"` | `"artiport"` | `"dream"`. `"all"` means the raw sources only.
    - claude.ai only: `project` (name/uuid, or `"any"`/`"none"`), `model`.
-    - Local sessions: `repo`, `model`, `session` (name or clync unit id).
+    - Local sessions: `repo`, `model`. `session` (title or clync unit id) works on any raw source.
       `worktree` applies to Claude Code/Codex; `branch` to Claude Code only.
    - Any source: `since` / `until` (ISO dates), `sort` (`"relevance"` default |
      `"recency"`), `limit`.

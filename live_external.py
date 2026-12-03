@@ -179,12 +179,10 @@ def grok_records(session: Session, *, include_tools: bool = False) -> list[Recor
 
 
 def _opencode_client():
-    from opencode_source import Client
+    from opencode_source import Client, require_v2
 
     client = Client()
-    version = _string(client.get(INFO_PATH)["version"], "OpenCode version")
-    if version.split(".")[0] != "2":
-        raise ValueError(f"OpenCode v2 required, got {version}")
+    require_v2(_string(client.get(INFO_PATH)["version"], "OpenCode version"))
     return client
 
 

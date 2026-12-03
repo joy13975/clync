@@ -1096,9 +1096,9 @@ def test_ask_tool_loop_uses_recent_activity_read_episode_noise_filter_and_cap(mo
         if op == store.recent_chunks.__name__:
             chunks = [
                 ("c-noise-1", "u1", 1, "claude_code", "[proj-a] Session A", "user", "[proj-a] Session A | user: /take-it-away", "2026-12-01"),
-                ("c-noise-2", "u1", 2, "claude_code", "[proj-a] Session A", "user", "[proj-a] Session A | user: continue", "2026-12-01"),
+                ("c-noise-2", "u1", 2, "claude_code", "[proj-a] Session A", "user", "[proj-a] Session A: continue", "2026-12-01"),
                 ("c-real", "u1", 5, "claude_code", "[proj-a] Migration policy", "user",
-                 "[proj-a] Migration policy | user: Keep schema migrations out of app code and gate rollout on QA p95.", "2026-12-01"),
+                 "[proj-a] Migration policy: Keep schema migrations out of app code and gate rollout on QA p95.", "2026-12-01"),
             ]
             return [
                 {
@@ -1209,7 +1209,7 @@ def test_ask_tool_loop_uses_recent_activity_read_episode_noise_filter_and_cap(mo
     recent_out = t1_results[0]["toolResult"]["content"][0]["text"]
     search_out = t1_results[1]["toolResult"]["content"][0]["text"]
     assert "[S1]" in recent_out and "Migration policy" in recent_out
-    assert "/take-it-away" not in recent_out
+    assert "/take-it-away" not in recent_out and "Session A: continue" not in recent_out
     assert "c-weak" not in search_out and "Unrelated low similarity" not in search_out
     # Turn 3 received read_episode surrounding turns.
     ep_out = converse_calls[2]["messages"][-1]["content"][0]["toolResult"]["content"][0]["text"]
@@ -1510,6 +1510,15 @@ def test_slack_trace_o1_index_fallback_and_citation_resolution(tmp_path, monkeyp
     mem_s3 = _MemS3()
     monkeypatch.setattr(handler, "STAGING_BUCKET", "owner-bucket")
     monkeypatch.setattr(handler.boto3, "client", lambda *_a, **_kw: mem_s3)
+    import time
+
+    base_sec = int(time.time())
+    q_ts = f"{base_sec - 3}.465899"
+    r_ts = f"{base_sec}.316259"
+    link_ts = f"{base_sec + 1}.000100"
+    r_p = r_ts.replace(".", "")
+    permalink = f"https://example.slack.com/archives/C12345/p{r_p}?thread_ts={q_ts}"
+
     ask_id, ask_key = handler._record_ask(
         {"arn": "arn:aws:sts::444455556666:assumed-role/clync-share-slack-alice-role/bot"},
         question="Why serverless?",
@@ -1521,25 +1530,21 @@ def test_slack_trace_o1_index_fallback_and_citation_resolution(tmp_path, monkeyp
             "slack_user_name": "Bob",
             "channel_id": "C12345",
             "trigger": "mention",
-            "thread_ts": "1796090866.465899",
-            "question_ts": "1796090866.465899",
-            "reply_ts": "1796090869.316259",
+            "thread_ts": q_ts,
+            "question_ts": q_ts,
+            "reply_ts": r_ts,
         },
         thread_turns=[],
         persona_used=True,
         retrieved_slots=[{"slot": "S1", "source": "claude_code", "unit_id": "u1", "msg_idx": 4, "unit_name": "arch", "sender": "user", "date": "2026-11-30", "dense_sim": 0.91, "cited": True, "handle": "clync-alice-abc123"}],
     )
-    assert "asks/by-slack/C12345/1796090869.316259.json" in objects
-    assert "asks/by-slack/C12345/1796090866.465899.json" in objects
-
     # Fallback reply_ts linking works and rejects path traversal.
     handler._handle_link_slack_reply(
-        {"ask_key": ask_key, "ask_id": ask_id, "channel_id": "C12345", "reply_ts": "1796090870.000100"}
+        {"ask_key": ask_key, "ask_id": ask_id, "channel_id": "C12345", "reply_ts": link_ts}
     )
-    assert "asks/by-slack/C12345/1796090870.000100.json" in objects
     with pytest.raises(ValueError):
         handler._handle_link_slack_reply(
-            {"ask_key": "../secret.json", "ask_id": ask_id, "channel_id": "C12345", "reply_ts": "1796090870.000100"}
+            {"ask_key": "../secret.json", "ask_id": ask_id, "channel_id": "C12345", "reply_ts": link_ts}
         )
 
     # trace_slack_link resolves O(1) via by-slack index + invokes resolve_citation, and list_owner_asks ignores index pointers.
@@ -1568,22 +1573,19 @@ def test_slack_trace_o1_index_fallback_and_citation_resolution(tmp_path, monkeyp
         lambda arn, action, params, **_kw: {"handle": params["handle"], "text": "Resolved transcript excerpt"},
     )
     assert len(deploy.list_owner_asks("alice", limit=10)) == 1
-    traced = deploy.trace_slack_link(
-        "https://example.slack.com/archives/C12345/p1796090869316259?thread_ts=1796090866.465899",
-        owner="alice",
-    )
+    traced = deploy.trace_slack_link(permalink, owner="alice")
     assert traced["record"]["id"] == ask_id
     assert traced["record"]["persona_used"] is True
     assert traced["resolved_citations"][0]["text"] == "Resolved transcript excerpt"
+    link_permalink = f"https://example.slack.com/archives/C12345/p{link_ts.replace('.', '')}"
+    assert deploy.trace_slack_link(link_permalink, owner="alice", resolve_citations=False)["record"]["id"] == ask_id
 
     # Deleting the by-slack pointers exercises the pre-index date-scan fallback.
-    for k in [k for k in objects if k.startswith("asks/by-slack/")]:
+    index_keys = [k for k in objects if k.startswith(f"{handler.SLACK_INDEX_PREFIX}/")]
+    assert len(index_keys) == 3
+    for k in index_keys:
         del objects[k]
-    fallback = deploy.trace_slack_link(
-        "https://example.slack.com/archives/C12345/p1796090869316259?thread_ts=1796090866.465899",
-        owner="alice",
-        resolve_citations=False,
-    )
+    fallback = deploy.trace_slack_link(permalink, owner="alice", resolve_citations=False)
     assert fallback["record"]["id"] == ask_id
     assert fallback["resolved_citations"] == []
 

@@ -187,14 +187,29 @@ def _decrypt_cookie(enc: bytes, key: bytes) -> str:
     raise RuntimeError("Decrypted cookie is not valid UTF-8 text.")
 
 
+def _chrome_profile_cache() -> dict:
+    local_state = json.loads((CHROME_DIR / "Local State").read_text())
+    return local_state.get("profile", {}).get("info_cache", {})
+
+
+def list_chrome_profiles() -> list[str]:
+    return sorted(info["name"] for info in _chrome_profile_cache().values() if info.get("name"))
+
+
+def _available_profiles_hint() -> str:
+    try:
+        names = list_chrome_profiles()
+    except (OSError, json.JSONDecodeError):
+        return ""
+    return f" Available Chrome profiles: {names}." if names else ""
+
+
 def resolve_profile_dir(display_name: str) -> Path:
     """Map a Chrome profile *display name* (e.g. 'Research') to its directory."""
-    local_state = json.loads((CHROME_DIR / "Local State").read_text())
-    cache = local_state.get("profile", {}).get("info_cache", {})
+    cache = _chrome_profile_cache()
     matches = [d for d, info in cache.items() if info.get("name") == display_name]
     if not matches:
-        names = sorted(info.get("name") for info in cache.values())
-        raise RuntimeError(f"No Chrome profile named {display_name!r}. Available: {names}")
+        raise RuntimeError(f"No Chrome profile named {display_name!r}. Available: {list_chrome_profiles()}")
     if len(matches) > 1:
         raise RuntimeError(f"Multiple profiles named {display_name!r}: {matches}")
     return CHROME_DIR / matches[0]
@@ -1368,7 +1383,7 @@ def _require_profile(args, *, attr: str, env: str) -> str:
     if not profile:
         raise RuntimeError(
             f"No Chrome profile given. Pass --{attr.replace('_', '-')} NAME "
-            f"or set ${env}."
+            f"or set ${env}.{_available_profiles_hint()}"
         )
     return profile
 
@@ -1382,13 +1397,28 @@ def _require_chatgpt_profile(args) -> str:
 
 
 def cmd_whoami(args) -> int:
-    profile = _require_claude_profile(args)
-    orgs = resolve_orgs(ClaudeClient(read_auth_cookies(profile), profile), args.org)
-    print(f"Chrome profile : {profile}")
-    print(f"Orgs to sync   : {len(orgs)}")
-    for org in orgs:
-        print(f"  - {org.get('name')!r}  uuid={org['uuid']}  "
-              f"billing={org.get('billing_type')}  caps={org.get('capabilities')}")
+    claude_profile = args.claude_profile
+    chatgpt_profile = args.chatgpt_profile
+    if not claude_profile and not chatgpt_profile:
+        raise RuntimeError(
+            f"No Chrome profile given. Pass --claude-profile NAME (or set ${CLAUDE_PROFILE_ENV}) "
+            f"and/or --chatgpt-profile NAME (or set ${CHATGPT_PROFILE_ENV})."
+            f"{_available_profiles_hint()}"
+        )
+    if claude_profile:
+        orgs = resolve_orgs(ClaudeClient(read_auth_cookies(claude_profile), claude_profile), args.org)
+        print(f"Claude.ai profile : {claude_profile}")
+        print(f"Orgs to sync      : {len(orgs)}")
+        for org in orgs:
+            print(f"  - {org.get('name')!r}  uuid={org['uuid']}  "
+                  f"billing={org.get('billing_type')}  caps={org.get('capabilities')}")
+    if chatgpt_profile:
+        import chatgpt
+        email = chatgpt.ChatGPTClient(
+            read_chatgpt_cookies(chatgpt_profile), chatgpt_profile
+        ).account_email()
+        print(f"ChatGPT profile   : {chatgpt_profile}")
+        print(f"ChatGPT account   : {email or '(unknown)'}")
     return 0
 
 
@@ -2502,7 +2532,8 @@ def main() -> int:
     split_cred.add_argument("--org", help="restrict Claude.ai to one org name or uuid "
                                       "(default: all chat-capable orgs)")
 
-    sub.add_parser("whoami", parents=[claude_cred], help="print the resolved Claude.ai account + org"
+    sub.add_parser("whoami", parents=[split_cred],
+                   help="print the resolved Claude.ai org(s) and/or ChatGPT account"
                    ).set_defaults(func=cmd_whoami)
 
     sp = sub.add_parser(
@@ -2586,7 +2617,7 @@ def main() -> int:
     sp.add_argument("--repo", help="local session repo name")
     sp.add_argument("--worktree", help="Claude Code worktree name")
     sp.add_argument("--branch", help="Claude Code git branch")
-    sp.add_argument("--session", help="local session name or clync unit id")
+    sp.add_argument("--session", help="conversation/session title or clync unit id")
     sp.add_argument("--sender", help="whose words the hit must be: user | assistant")
     sp.add_argument("--per-unit", type=int, default=1, dest="per_unit",
                     help="hits one unit may contribute (default 1)")

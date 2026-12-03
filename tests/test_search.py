@@ -477,6 +477,33 @@ def test_a_renumbered_text_stable_message_is_repositioned_without_re_embed(pg_te
     assert search.build_index(full=False)["repositioned_chunks"] == 0   # settled
 
 
+def test_sender_relabel_refreshes_chunks_without_re_embedding(pg_test_db, mock_embed, monkeypatch):
+    search = pg_test_db
+    _seed_cc("u", "Relabel", "repo", ["keep schema migrations out of app code"],
+             senders=["assistant"])
+    search.build_index(full=False)
+    assert search.hybrid_search("schema migrations", sender="user") == []
+
+    embedded: list[str] = []
+    real = search._embed
+    monkeypatch.setattr(search, "_embed",
+                        lambda texts, max_length: (embedded.extend(texts),
+                                                   real(texts, max_length))[1])
+
+    con = clync.connect()
+    con.execute("UPDATE messages SET sender='user' WHERE unit_id='u' AND idx=0")
+    con.commit()
+    con.close()
+
+    stats = search.build_index(full=False)
+    assert embedded == [], "a sender relabel must not re-embed"
+    assert stats["chunks"] == 0
+    assert stats["repositioned_chunks"] == 1
+    assert [h["unit_id"] for h in search.hybrid_search("schema migrations", sender="user")] == ["u"]
+    assert search.hybrid_search("schema migrations", sender="assistant") == []
+    assert search.build_index(full=False)["repositioned_chunks"] == 0
+
+
 def test_embedding_is_split_into_bounded_calls_and_reports_progress(monkeypatch,
                                                                     capsys):
     """`encode` tokenises and pads whatever list it is handed before any forward

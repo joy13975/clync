@@ -543,7 +543,13 @@ def _project_client(monkeypatch, pages, pairs):
         parsed = urlsplit(url)
         query = parse_qs(parsed.query)
         page = query.get('cursor', query.get('offset', [None]))[0]
-        key = (parsed.path.removeprefix('/backend-api'), None if page == '0' else page)
+        is_archived = query.get('is_archived', [None])[0]
+        path = parsed.path.removeprefix('/backend-api')
+        if is_archived is not None:
+            path = f'{path}?is_archived={is_archived}'
+        key = (path, None if page == '0' else page)
+        if is_archived is not None and key not in pages:
+            return _FakeResp(200, json.dumps({'items': [], 'total': 0}))
         response = pages[key]
         if isinstance(response, Exception):
             raise response
@@ -607,6 +613,7 @@ def test_project_threads_paginate_merge_and_remain_searchable(pg_test_db, mock_e
     {'cursor': None},
     {'items': [], 'cursor': 'repeated'},
     'truncated general listing',
+    'truncated archived listing',
 ])
 def test_incomplete_listing_cannot_delete_stored_threads(pg_test_db, monkeypatch, broken):
     pair = _pair('preserved', '2026-08-15T05:00:00Z', 'important prompt', 'important answer')
@@ -623,12 +630,39 @@ def test_incomplete_listing_cannot_delete_stored_threads(pg_test_db, monkeypatch
     if broken == 'truncated general listing':
         pages[('/conversations', None)] = {'items': [], 'total': 1}
         pages[('/gizmos/snorlax/sidebar', None)] = {'items': [], 'cursor': None}
+    elif broken == 'truncated archived listing':
+        pages[('/conversations?is_archived=true', None)] = {'items': [], 'total': 1}
+        pages[('/gizmos/snorlax/sidebar', None)] = {'items': [], 'cursor': None}
     _project_client(monkeypatch, pages, [])
     with pytest.raises((RuntimeError, KeyError, ValueError)):
         clync.ingest_chatgpt('prof')
     with clync.connect() as con:
         assert con.execute("SELECT count(*) AS n FROM messages WHERE unit_id=%s",
                            (pair[0]['id'],)).fetchone()['n'] == 2
+
+
+def test_archived_conversations_are_ingested_and_not_deleted_when_archived(pg_test_db, monkeypatch):
+    active = _pair('active-1', '2026-08-15T05:00:00Z', 'active prompt', 'active answer')
+    arch1 = _pair('arch-1', '2026-08-14T05:00:00Z', 'arch prompt 1', 'arch answer 1')
+    arch2 = _pair('arch-2', '2026-08-13T05:00:00Z', 'arch prompt 2', 'arch answer 2')
+    pages = {
+        ('/conversations', None): {'items': [active[0]], 'total': 1},
+        ('/conversations?is_archived=true', None): {'items': [arch1[0]], 'total': 2},
+        ('/conversations?is_archived=true', '1'): {'items': [arch2[0]], 'total': 2},
+        ('/gizmos/snorlax/sidebar', None): {'items': [], 'cursor': None},
+    }
+    client = _project_client(monkeypatch, pages, [active, arch1, arch2])
+    stats = clync.ingest_chatgpt('prof')
+    assert stats['fetched'] == 3 and stats['conversations_in_db'] == 3
+
+    # Archiving active-1 moves it out of the default listing into is_archived=true.
+    pages[('/conversations', None)] = {'items': [], 'total': 0}
+    pages[('/conversations?is_archived=true', None)] = {'items': [active[0], arch1[0]], 'total': 3}
+    pages[('/conversations?is_archived=true', '2')] = {'items': [arch2[0]], 'total': 3}
+    monkeypatch.setattr(client, 'get_conversation', lambda cid: pytest.fail('unchanged detail fetched'))
+    stats = clync.ingest_chatgpt('prof')
+    assert stats['unchanged'] == 3 and stats['conversations_removed'] == 0
+    assert stats['conversations_in_db'] == 3
 
 
 def test_general_pagination_uses_total_when_server_returns_short_pages(monkeypatch):

@@ -209,6 +209,54 @@ def test_only_the_human_channel_is_the_user_and_reaches_the_index(tmp_path):
     assert {by_id[i].sender for i in searchable} == set(cc.EMBEDDED_SENDERS)
 
 
+def test_queued_command_attachments_index_only_human_turns(tmp_path):
+    base = {"cwd": "/Users/example/code/clync", "gitBranch": "main", "version": "2.1.325",
+            "entrypoint": "cli", "sessionId": "sess-q"}
+    events = [
+        _event(type="user", uuid="q0", timestamp="2026-04-01T00:00:00Z",
+               origin={"kind": "human"}, message={"role": "user", "content": "start work"}, **base),
+        _event(type="attachment", uuid="q1", timestamp="2026-04-01T00:00:01Z",
+               renderedRole="system",
+               attachment={"type": "queued_command", "origin": {"kind": "human"},
+                           "humanTurn": True, "prompt": "keep sidebar draggable up to 40vw"},
+               **base),
+        _event(type="attachment", uuid="q2", timestamp="2026-04-01T00:00:02Z",
+               renderedRole="system",
+               attachment={"type": "queued_command", "origin": {"kind": "human"},
+                           "humanTurn": True, "prompt": [
+                               {"type": "text", "text": "check allowance before creating key"},
+                               {"type": "image", "source": {"type": "base64", "data": "abc"}}]},
+               **base),
+        _event(type="attachment", uuid="q3", timestamp="2026-04-01T00:00:03Z",
+               renderedRole="system",
+               attachment={"type": "queued_command", "origin": {"kind": "task-notification"},
+                           "prompt": "subagent finished"},
+               **base),
+        _event(type="attachment", uuid="q4", timestamp="2026-04-01T00:00:04Z",
+               renderedRole="system",
+               attachment={"type": "queued_command", "origin": {"kind": "peer"},
+                           "prompt": "peer ping"},
+               **base),
+        _event(type="attachment", uuid="q5", timestamp="2026-04-01T00:00:05Z",
+               attachment={"type": "queued_command", "commandMode": "task-notification",
+                           "prompt": "legacy background task"},
+               **base),
+        _event(type="attachment", uuid="q6", timestamp="2026-04-01T00:00:06Z",
+               attachment={"type": "diagnostics", "origin": {"kind": "human"},
+                           "prompt": "not a queued command"},
+               **base),
+    ]
+    p = tmp_path / "proj" / "sess-q.jsonl"
+    _write_session(p, events)
+    by_id = {m.msg_id: m for m in cc.parse_session(p).messages}
+
+    assert set(by_id) == {"q0", "q1", "q2"}
+    assert by_id["q1"].sender in dream.USER_SENDERS and by_id["q1"].embed_text is None
+    assert "draggable up to 40vw" in by_id["q1"].text
+    assert by_id["q2"].sender in dream.USER_SENDERS and by_id["q2"].embed_text is None
+    assert "check allowance before creating key" in by_id["q2"].text
+
+
 _FORK_QUESTION = "Keep the clamp or drop it?"
 _ANSWER_TAIL = "and the producer must never emit the bad value in the first place"
 _ANSWER_WORDS = ("drop it — a clamp is compensation, " * 40) + _ANSWER_TAIL

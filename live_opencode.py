@@ -10,10 +10,9 @@ from pathlib import Path
 
 from live_external import _string, opencode_message_records
 from live_types import Session
-from opencode_source import Client, _MACHINE_TYPES, _iso, _validate_info
+from opencode_source import _MACHINE_TYPES, Client, _iso, _validate_info, require_v2
 
 # Projection contract: anomalyco/opencode@dc2ffcf8, session/history.ts and session/blob.ts.
-_VERSION = "2.2.6"
 _COLUMNS = {
     "session_v2": {"id": "TEXT", "project_id": "TEXT", "parent_id": "TEXT",
                    "directory": "TEXT", "title": "TEXT", "time_created": "INTEGER",
@@ -28,8 +27,7 @@ _COLUMNS = {
 
 
 def _native_path(client, info):
-    if info["version"] != _VERSION:
-        raise ValueError(f"OpenCode native search supports {_VERSION}, got {info['version']}")
+    require_v2(info.get("version"))
     if info["hostname"] != socket.gethostname() or type(info["pid"]) is not int or info["pid"] <= 0:
         raise ValueError("OpenCode native search requires a verified local service hostname and PID")
     result = subprocess.run([client.command, "debug", "paths", "db"], capture_output=True,

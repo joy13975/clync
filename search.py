@@ -281,9 +281,10 @@ _UNIT_COLS = ("kind", "source", "unit_name", "title", "updated_at", "model",
 
 def _load_chunks(con) -> list[dict]:
     """Every retrievable unit's messages -> chunk rows. The `text` field is the
-    exact string embedded: `<display name> | <sender>: <piece>` (project docs use
-    `<display name>: <piece>`). A message's tighter `embed_text` overrides `text`;
-    an empty `embed_text` (pure tool output) contributes no chunk."""
+    exact string embedded: `<display name>: <piece>` (sender lives in its own
+    column so a sender relabel refreshes in place without re-embedding). A
+    message's tighter `embed_text` overrides `text`; an empty `embed_text` (pure
+    tool output) contributes no chunk."""
     q = ("SELECT m.msg_id, m.unit_id, m.sender, m.idx, "
          "COALESCE(m.embed_text, m.text) AS etext, m.created_at, "
          "u.kind, u.source, u.title, u.updated_at, u.model, u.project_uuid, "
@@ -294,7 +295,7 @@ def _load_chunks(con) -> list[dict]:
     chunks: list[dict] = []
     for r in con.execute(q).fetchall():
         name = _display_name(r["kind"], r["title"], r["project_name"], r["repo"])
-        prefix = f"{name}: " if r["kind"] == "project_doc" else f"{name} | {r['sender']}: "
+        prefix = f"{name}: "
         for j, piece in enumerate(_pieces(r["etext"])):
             text = f"{prefix}{piece}"
             # Message identity is (unit_id, msg_id) — a cc resume stores the same
@@ -407,8 +408,9 @@ def build_index(full: bool = False) -> dict:
     a whole session for one edited message.
 
     Columns a chunk carries but does not embed are refreshed without embedding:
-    unit-derived ones per unit (`_unit_meta_signature`), message-derived position
-    ones (`msg_idx`, `created_at`) per chunk when a text-stable message is renumbered.
+    unit-derived ones per unit (`_unit_meta_signature`), and message-derived ones
+    (`sender`, `msg_idx`, `created_at`) per chunk when a text-stable message is
+    relabelled or renumbered.
 
     The store must already be provisioned (callers do it at command entry)."""
     with connect_pg() as con:
@@ -418,9 +420,9 @@ def build_index(full: bool = False) -> dict:
         by_unit: dict[str, list[dict]] = {}
         for c in chunks:
             by_unit.setdefault(c["unit_id"], []).append(c)
-        stored = {r["chunk_id"]: (r["text"], r["msg_idx"], r["created_at"]) for r in
+        stored = {r["chunk_id"]: (r["text"], r["sender"], r["msg_idx"], r["created_at"]) for r in
                   con.execute(
-                      "SELECT chunk_id, text, msg_idx, created_at FROM chunks").fetchall()}
+                      "SELECT chunk_id, text, sender, msg_idx, created_at FROM chunks").fetchall()}
         metas = {u: _unit_meta_signature(by_unit.get(u, [])) for u in universe}
         indexed = {r["unit_id"]: r["signature"] for r in
                    con.execute("SELECT unit_id, signature FROM indexed_units").fetchall()}
@@ -429,14 +431,10 @@ def build_index(full: bool = False) -> dict:
             c for c in chunks if c["chunk_id"] not in stored
             or stored[c["chunk_id"]][0] != c["text"]]
         dropped = set(stored) - {c["chunk_id"] for c in chunks}
-        # A chunk's `msg_idx`/`created_at` come from its message, not its `text` and
-        # not its unit, so neither the per-chunk text check nor the per-unit metadata
-        # signature catches a text-stable message that was renumbered — reposition it
-        # in place, no re-embed.
         reposition = [] if full else [
             c for c in chunks if c["chunk_id"] in stored
             and stored[c["chunk_id"]][0] == c["text"]
-            and stored[c["chunk_id"]][1:] != (c["msg_idx"], c["created_at"])]
+            and stored[c["chunk_id"]][1:] != (c["sender"], c["msg_idx"], c["created_at"])]
         refresh = set() if full else {u for u in universe if indexed.get(u) != metas[u]}
         gone = set(indexed) - universe
         if not stale_chunks and not dropped and not reposition and not refresh and not gone:
@@ -463,8 +461,9 @@ def build_index(full: bool = False) -> dict:
                 tuple(c[k] for k in CHUNK_COLS)
                 + (_dense_literal(d), _sparse_literal(s)))
         for c in reposition:
-            con.execute("UPDATE chunks SET msg_idx=%s, created_at=%s WHERE chunk_id=%s",
-                        (c["msg_idx"], c["created_at"], c["chunk_id"]))
+            con.execute(
+                "UPDATE chunks SET sender=%s, msg_idx=%s, created_at=%s WHERE chunk_id=%s",
+                (c["sender"], c["msg_idx"], c["created_at"], c["chunk_id"]))
         assignments = ", ".join(f"{col}=%s" for col in _UNIT_COLS)
         for u in refresh:
             first = (by_unit.get(u) or [{}])[0]
@@ -505,7 +504,7 @@ FACET_SOURCES = {
     "repo": frozenset({"claude_code", "codex_cli", "opencode", "pi"}),
     "worktree": frozenset({"claude_code", "codex_cli"}),
     "branch": frozenset({"claude_code"}),
-    "session": frozenset({"claude_code", "codex_cli", "opencode", "pi"}),
+    "session": frozenset(RAW_SOURCES),
     "project": frozenset({"claude_ai", "chatgpt", "artiport"}),
     "model": frozenset({"claude_ai", "claude_code", "codex_cli", "chatgpt", "opencode", "pi"}),
     "sender": frozenset(RAW_SOURCES),
