@@ -9,7 +9,7 @@ description = "Lightweight IAM-authenticated MCP relay and CLI for clync-share L
 requires-python = ">=3.11"
 dependencies = [
     "boto3>=1.35",
-    "mcp>=1.2,<2",
+    "mcp>=1.23,<2",
 ]
 
 [project.scripts]
