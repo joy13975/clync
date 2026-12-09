@@ -86,7 +86,7 @@ subscription's rate limits, same as any interactive session.
    For Claude Code, check `entrypoint` — only `"cli"` sessions are ingested; a
    session run via `sdk-cli`/`sdk-py`, or a subagent transcript, is out of
    scope by design (ADR 0003), not a bug.
-4. **MCP `search_history` in Claude Code returns stale results / stale tool description** → the MCP server is a long-lived subprocess that loaded the code at session start. **Restart the Claude Code session** to pick up the current code (this also reaps stale `mcp_server.py` processes). The CLI always runs current code.
+4. **MCP `search_history` in Claude Code returns stale results / stale tool description** → the MCP server is one long-lived host-wide launchd service that loaded the code when it started. **Run `launchctl kickstart -k gui/$(id -u)/io.clync.mcp`** to pick up the current code. The CLI always runs current code.
 5. **Stale results after new chats or coding sessions** → the daily scheduled sync may not have run (Mac asleep). Run `clync sync --claude-profile <ClaudeProfile> --chatgpt-profile <ChatGPTProfile>` now, or check `clync status`.
 6. **Dream run reports it hit a throttle / was cut short** → this is expected, not a defect — the subscription's rate limit was hit, the run stopped cleanly and recorded its state. Just re-run `clync dream run` (or `clync dream backfill`) later; it resumes from where it stopped rather than re-doing work.
 7. **`clync dream status` shows failed queue items (or `clync doctor`'s `dream` line has a nonzero failed count)** → inspect with `clync dream status`; a failed item keeps its raw error, so read that before re-running. Re-running the same `dream run`/`backfill` retries the outstanding work.

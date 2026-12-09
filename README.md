@@ -71,7 +71,7 @@ the CLI exits **2** for partial/unavailable coverage while still returning verif
 
 MCP exposes the same engine as **`search_sessions`** and **`read_session`**. Server
 startup and live requests do not initialize the archive or warm a model. Archived
-tools initialize the store on first use. Reload existing MCP clients after updating.
+tools initialize the store on first use. Restart the shared server after updating.
 Pi reads native JSONL directly using candidate-first `rg` scans, without invoking a Pi CLI.
 The default root follows `PI_CODING_AGENT_DIR` (normally `~/.pi/agent`);
 `CLYNC_PI_ROOT` overrides its sessions directory. Both grouped and flat session roots work.
@@ -125,23 +125,18 @@ daily sync. The separate `sync` command imports and indexes your history.
 
 ## Connect an assistant
 
-**Claude Code:** open a new session after setup.
+One server per host serves every harness. `clync setup` (or `clync mcp-install` alone)
+starts it under launchd (`io.clync.mcp`, restarted if it dies) and registers its URL,
+`http://127.0.0.1:$CLYNC_MCP_PORT/mcp` (default port 54330), with each of Claude Code,
+Codex, OpenCode and Pi that is installed; `clync-share` is served the same way on
+`$CLYNC_SHARE_PORT` (default 54331) and registered with Claude Code. Open a new session
+in each harness afterwards. If the server is down, every tool call fails with a
+connection error until launchd restarts it; `clync doctor` shows the state.
 
-**Codex:** register from the repository directory:
-
-```sh
-codex mcp add clync -- /bin/zsh -lc \
-  'exec uv run --project "$1" python "$1/mcp_server.py"' clync "$PWD"
-```
-
-**OpenCode v2:** register from the repository directory:
-
-```sh
-opencode mcp add clync --global -- /bin/zsh -lc \
-  'exec uv run --project "$1" python "$1/mcp_server.py"' clync "$PWD"
-opencode mcp list
-clync doctor --mcp-client opencode
-```
+The server listens on loopback only and refuses any request whose `Host` or `Origin`
+is not a loopback name, so a web page cannot reach it through DNS rebinding. Any local
+process of the same machine can still call it and read your history, exactly as it
+could read the session files themselves.
 
 OpenCode discovers compatible skills separately from MCP servers. Loading the Clync
 skill does not connect its tools, and importing OpenCode history below does not
@@ -150,11 +145,10 @@ exposes connected tools through catalog discovery. Configuration reloads automat
 
 **Grok Build:** [Claude compatibility](https://docs.x.ai/build/features/mcp-servers#compatibility),
 enabled by default, discovers the registration in `~/.claude.json`.
-Other local stdio MCP clients can launch the same server command.
-The login shell resolves `uv` from the current PATH, so the registration does
-not depend on the Python environment that originally installed `uv`. `doctor`
-checks Claude Code by default; `--mcp-client codex` checks Codex registration and its
-executable, while the OpenCode check queries the current location's live connection state.
+Any other MCP client that speaks streamable HTTP can use the same URL.
+`doctor` checks Claude Code by default; `--mcp-client codex` checks Codex registration,
+while the OpenCode check queries the current location's live connection state. Both also
+check that the service listens.
 
 Ask “Why did I choose Postgres?” or “Find the session where we fixed ChatGPT sync.”
 
@@ -223,8 +217,9 @@ searchable; payload deletion removes their imported text and embeddings, even
 with `--no-index`. Search with `--source artiport` or the normal all-source tools.
 Artifact text is excluded from Dream distillation so expiration cannot leave a
 permanent distilled copy.
-After updating clync, reload existing MCP clients so their running server process
-loads the new source; the CLI and newly started MCP clients load it immediately.
+After updating clync, restart the shared server on the new source with
+`launchctl kickstart -k gui/$(id -u)/io.clync.mcp` (`io.clync.share` for `clync-share`);
+the CLI loads it immediately.
 
 ## Dream
 
@@ -296,8 +291,8 @@ History and the index live under `~/.local/share/clync` by default
 is shared with the assistant that queries it.
 
 `uv run python clync.py unsetup` removes the scheduler and Claude Code integration,
-stops the database, and retains its data. Remove manually added MCP registrations
-separately.
+stops the database and the shared MCP servers, unregisters them from every harness,
+and retains its data.
 
 <details>
 <summary>Staying out of the way</summary>

@@ -37,6 +37,7 @@ def healthy_doctor(monkeypatch, tmp_path):
     monkeypatch.setattr(clync, "connect", lambda: _FakeConnection())
     monkeypatch.setattr(clync, "get_meta", lambda con, key: None)
     monkeypatch.setitem(sys.modules, "mcp_server", types.ModuleType("mcp_server"))
+    monkeypatch.setattr(clync, "mcp_listening", lambda service: True)
 
     import dream
     monkeypatch.setattr(dream, "status", lambda con: {
@@ -86,18 +87,24 @@ def test_doctor_requires_database_supervision(healthy_doctor, monkeypatch, store
 
 
 @pytest.mark.parametrize("client", ["claude", "codex"])
-def test_doctor_rejects_missing_mcp_executable(healthy_doctor, monkeypatch, tmp_path, client):
-    executable = str(tmp_path / "removed-python-version/bin/uv")
+def test_doctor_rejects_a_per_session_stdio_registration(healthy_doctor, monkeypatch, tmp_path, client):
     if client == "claude":
         (tmp_path / ".claude.json").write_text(json.dumps({
-            "mcpServers": {"clync": {"command": executable, "args": []}}}))
+            "mcpServers": {"clync": {"command": "uv", "args": []}}}))
     else:
         config = tmp_path / ".codex/config.toml"
         config.parent.mkdir()
-        config.write_text(f'[mcp_servers.clync]\ncommand = "{executable}"\nargs = []\n')
+        config.write_text('[mcp_servers.clync]\ncommand = "uv"\nargs = []\n')
     monkeypatch.setattr(subprocess, "run", lambda argv, **kwargs:
                         subprocess.CompletedProcess(argv, 0, stdout="", stderr=""))
     assert clync.cmd_doctor(types.SimpleNamespace(mcp_client=client)) == 1
+
+
+def test_doctor_fails_when_the_shared_server_is_not_listening(healthy_doctor, monkeypatch):
+    monkeypatch.setattr(clync, "mcp_listening", lambda service: False)
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kwargs:
+                        subprocess.CompletedProcess(argv, 0, stdout="", stderr=""))
+    assert clync.cmd_doctor(types.SimpleNamespace(mcp_client="claude")) == 1
 
 
 @pytest.mark.parametrize("state,expected", [

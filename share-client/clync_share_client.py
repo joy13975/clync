@@ -1,4 +1,4 @@
-"""Lightweight IAM-authenticated client & stdio MCP relay for clync-share Lambdas.
+"""Lightweight IAM-authenticated client & host-wide HTTP MCP relay for clync-share Lambdas.
 
 Zero PyTorch or Postgres dependencies — usable standalone via `uvx` by teammates
 without `clync` installed, and imported directly by `clync` for unified local +
@@ -25,10 +25,22 @@ ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 SHARES_FILENAME = "shares.json"
 MCP_SERVER_NAME = "clync-share"
 PUBLIC_REPO_URL = "git+https://github.com/joy13975/clync#subdirectory=share-client"
+LOOPBACK = "127.0.0.1"
+SHARE_PORT = int(os.environ.get("CLYNC_SHARE_PORT", "54331"))
 # A reader finds shares by listing the db-proxy Lambdas in its own account; `deploy-data` writes these.
 DBPROXY_NAME_PREFIX = "clync-share-dbproxy-"
 SHARE_OWNER_TAG = "Owner"
 SHARE_ARN_TAG = "ClyncShareArn"
+
+
+def loopback_http(port: int) -> dict[str, Any]:
+    """FastMCP settings for a host-wide server. Loopback binding makes FastMCP validate Host and
+    Origin against loopback names. Stateless, so a restart leaves no client session to lose."""
+    return {"host": LOOPBACK, "port": port, "stateless_http": True}
+
+
+def mcp_url(port: int) -> str:
+    return f"http://{LOOPBACK}:{port}/mcp"
 
 
 def data_home() -> Path:
@@ -437,23 +449,12 @@ def _register_claude_mcp() -> bool:
     claude = shutil.which("claude")
     if not claude:
         return False
-    cmd = [
-        claude,
-        "mcp",
-        "add",
-        "--scope",
-        "user",
-        MCP_SERVER_NAME,
-        "--",
-        "uvx",
-        "--from",
-        PUBLIC_REPO_URL,
-        "clync-share",
-        "serve",
-    ]
     subprocess.run([claude, "mcp", "remove", "--scope", "user", MCP_SERVER_NAME],
                    capture_output=True, text=True, check=False)
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    res = subprocess.run(
+        [claude, "mcp", "add", "--scope", "user", "--transport", "http",
+         MCP_SERVER_NAME, mcp_url(SHARE_PORT)],
+        capture_output=True, text=True, check=False)
     if res.returncode != 0:
         raise RuntimeError(f"`claude mcp add` failed: {res.stderr.strip()}")
     return True
@@ -621,7 +622,7 @@ def register_share_tools(
 def run_mcp_server(inline_endpoints: list[str] | None = None, profile: str | None = None) -> None:
     from mcp.server.fastmcp import FastMCP
 
-    app = FastMCP(MCP_SERVER_NAME)
+    app = FastMCP(MCP_SERVER_NAME, **loopback_http(SHARE_PORT))
     if inline_endpoints:
         eps = {}
         for spec in inline_endpoints:
@@ -643,7 +644,7 @@ def run_mcp_server(inline_endpoints: list[str] | None = None, profile: str | Non
         register_share_tools(app, endpoints=eps, include_owner_tools=False)
     else:
         register_share_tools(app)
-    app.run()
+    app.run(transport="streamable-http")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -674,7 +675,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ask.add_argument("--context-file", default="", help="optional file whose contents are attached as context")
     p_ask.add_argument("--limit", type=int, default=8)
 
-    p_serve = sub.add_parser("serve", help="run stdio MCP server relaying configured clync-share endpoints")
+    p_serve = sub.add_parser("serve", help="run the host-wide streamable-HTTP MCP server relaying configured clync-share endpoints")
     p_serve.add_argument("--endpoint", action="append", default=[],
                          help="inline endpoint (<arn> or <alias>=<arn>); overrides shares.json")
     p_serve.add_argument("--profile", help="AWS profile for inline --endpoint values")
@@ -687,10 +688,8 @@ def main(argv: list[str] | None = None) -> int:
             if _register_claude_mcp():
                 print(f"  MCP   : registered `{MCP_SERVER_NAME}` in Claude Code (reload session to use)")
             else:
-                print(
-                    f"  MCP   : `claude` not on PATH; register manually:\n"
-                    f"          uvx --from '{PUBLIC_REPO_URL}' clync-share serve"
-                )
+                print(f"  MCP   : `claude` not on PATH; register the HTTP MCP server {mcp_url(SHARE_PORT)}")
+            print(f"  serve : keep one `uvx --from '{PUBLIC_REPO_URL}' clync-share serve` running per host")
         return 0
 
     if args.cmd == "available":

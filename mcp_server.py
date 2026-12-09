@@ -1,14 +1,12 @@
-"""MCP tools for archived recall and independent live session finding (stdio).
+"""MCP tools for archived recall and independent live session finding, served over
+streamable HTTP on loopback by the one host-wide launchd service (`clync mcp-install`).
 
 Read-only query layer over the contained Postgres store that `clync sync`
 populates (claude.ai + ChatGPT chats, local Claude Code + Codex CLI sessions,
 and project docs — ADR 0003). `search_history` is one faceted hybrid-search
 endpoint across all raw sources;
 `search_insights` is the dream-first surface over the DISTILLED layer (ADR 0004);
-`get_conversation` returns a full transcript by unit id. Registered with:
-
-    claude mcp add --scope user clync -- \
-        uv run --project ~/code/clync python ~/code/clync/mcp_server.py
+`get_conversation` returns a full transcript by unit id.
 
 Cancellation cannot interrupt an executing handler, so a hung handler can exhaust
 its pool and delay process exit.
@@ -31,7 +29,9 @@ import live_search
 import search
 from clync import (
     DEFAULT_TOPK,
+    MCP_PORT,
     ConversationNotFoundError,
+    _share_client,
     connect,
     ensure_cluster,
     read_conversation,
@@ -43,7 +43,7 @@ async def lifespan(server):
     yield
 
 
-mcp = FastMCP("clync", lifespan=lifespan)
+mcp = FastMCP("clync", lifespan=lifespan, **_share_client().loopback_http(MCP_PORT))
 _archive_ready = False
 _archive_lock = Lock()
 
@@ -313,14 +313,7 @@ def get_conversation(uuid: str, from_idx: int | None = None,
 
 
 def _register_share_endpoints() -> None:
-    import sys
-    from pathlib import Path
-
-    share_dir = str(Path(__file__).resolve().parent / "share-client")
-    if share_dir not in sys.path:
-        sys.path.insert(0, share_dir)
-    import clync_share_client
-
+    clync_share_client = _share_client()
     cfg = clync_share_client.load_shares()
     if cfg.get("endpoints"):
         clync_share_client.register_share_tools(mcp, endpoints=cfg["endpoints"])
@@ -330,4 +323,4 @@ _register_share_endpoints()
 
 
 if __name__ == "__main__":
-    mcp.run()
+    mcp.run(transport="streamable-http")

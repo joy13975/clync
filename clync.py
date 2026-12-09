@@ -32,12 +32,14 @@ import plistlib
 import re
 import shlex
 import shutil
+import socket
 import sqlite3          # Chrome's cookie store is SQLite; clync's own store is Postgres
 import subprocess
 import sys
 import tempfile
 import time
 import tomllib
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlencode
@@ -77,6 +79,7 @@ def _default_pg_bin() -> str:
 
 PG_BIN = Path(os.environ.get("CLYNC_PG_BIN") or _default_pg_bin())
 PG_PORT = int(os.environ.get("CLYNC_PG_PORT", "54329"))
+MCP_PORT = int(os.environ.get("CLYNC_MCP_PORT", "54330"))
 PG_DB = os.environ.get("CLYNC_PG_DB", "clync")
 if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", PG_DB):
     raise SystemExit(f"invalid $CLYNC_PG_DB {PG_DB!r} — must match [A-Za-z_][A-Za-z0-9_]*")
@@ -2089,6 +2092,16 @@ def cmd_doctor(args) -> int:
         problems.append(f"last scheduled run exited {last_exit} — "
                         "run `clync status` and inspect scheduled.log.")
 
+    for service in mcp_services():
+        job = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{service.label}"],
+                             capture_output=True, text=True)
+        up = job.returncode == 0 and mcp_listening(service)
+        print(f"MCP service : {service.name} {'listening' if up else 'DOWN'} "
+              f"({service.label}, {service.url})")
+        if not up:
+            problems.append(f"{service.name} MCP service is not running — run `clync mcp-install`; "
+                            f"inspect {service.log}.")
+
     if args.mcp_client == "opencode":
         route = "/api/mcp?" + urlencode({"location[directory]": str(Path.cwd())})
         reg = subprocess.run(["opencode", "api", "get", route],
@@ -2098,14 +2111,14 @@ def cmd_doctor(args) -> int:
         state = server["status"]["status"] if server else "not registered"
         print(f"MCP OpenCode: {state}")
         if state != "connected":
-            problems.append(f"OpenCode MCP {state} — see README 'Connect an assistant'.")
+            problems.append(f"OpenCode MCP {state} — run `clync mcp-install`.")
     else:
         client = args.mcp_client
         if client == "claude":
             reg = subprocess.run([client, "mcp", "get", MCP_NAME],
                                  capture_output=True, text=True, check=False)
             if reg.returncode != 0:
-                problems.append("Claude Code MCP not registered — see README.")
+                problems.append("Claude Code MCP not registered — run `clync mcp-install`.")
             path, parse, key = Path.home() / ".claude.json", json.loads, "mcpServers"
         else:
             path, parse, key = Path.home() / ".codex/config.toml", tomllib.loads, "mcp_servers"
@@ -2114,11 +2127,12 @@ def cmd_doctor(args) -> int:
             registration = parse(path.read_text()).get(key, {}).get(MCP_NAME)
         if registration:
             print(f"MCP register: registered with {client}")
-            if not shutil.which(registration["command"]):
-                problems.append(f"{client} MCP executable missing: {registration['command']} "
-                                "— re-register clync (see README).")
+            expected = mcp_services()[0].url
+            if registration.get("url") != expected:
+                problems.append(f"{client} MCP is not the shared server at {expected} (would spawn "
+                                "a server per session) — run `clync mcp-install`.")
         elif client == "codex":
-            problems.append("Codex MCP not registered — see README.")
+            problems.append("Codex MCP not registered — run `clync mcp-install`.")
 
     if problems:
         print("\nPROBLEMS:")
@@ -2193,6 +2207,161 @@ SKILL_LINK = Path.home() / ".claude/skills/clync"          # history-search (aut
 OPS_SKILL_LINK = Path.home() / ".claude/skills/clync-ops"  # operate/troubleshoot (invoked)
 CONNECT_SKILL_LINK = Path.home() / ".claude/skills/clync-connect"  # connect clync-share ARN
 MCP_NAME = "clync"
+MCP_CLIENTS = ("claude", "codex", "opencode", "pi")
+
+
+@dataclass(frozen=True)
+class McpService:
+    """One host-wide MCP server: its launchd job, its listening port and where it is registered."""
+    name: str
+    label: str
+    port_env: str
+    port: int
+    script: str
+    args: tuple[str, ...]
+    clients: tuple[str, ...]
+
+    @property
+    def url(self) -> str:
+        return _share_client().mcp_url(self.port)
+
+    @property
+    def plist_path(self) -> Path:
+        return PLIST_PATH.with_name(f"{self.label}.plist")
+
+    @property
+    def log(self) -> Path:
+        return DATA_HOME / f"{self.label}.log"
+
+
+def mcp_services() -> tuple[McpService, ...]:
+    return (
+        McpService(MCP_NAME, "io.clync.mcp", "CLYNC_MCP_PORT", MCP_PORT,
+                   "mcp_server.py", (), MCP_CLIENTS),
+        McpService("clync-share", "io.clync.share", "CLYNC_SHARE_PORT", _share_client().SHARE_PORT,
+                   "share-client/clync_share_client.py", ("serve",), ("claude",)),
+    )
+
+
+def mcp_service_plist(service: McpService) -> bytes:
+    """A login shell resolves PATH as it does for the daily job; `exec` leaves one process."""
+    command = "exec " + shlex.join(
+        [str(REPO_DIR / ".venv/bin/python"), str(REPO_DIR / service.script), *service.args])
+    return plistlib.dumps({
+        "Label": service.label,
+        "ProgramArguments": ["/bin/zsh", "-lc", command],
+        "EnvironmentVariables": {service.port_env: str(service.port)},
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "StandardOutPath": str(service.log),
+        "StandardErrorPath": str(service.log),
+    }, fmt=plistlib.FMT_XML)
+
+
+def mcp_listening(service: McpService) -> bool:
+    try:
+        socket.create_connection((_share_client().LOOPBACK, service.port), timeout=1).close()
+    except OSError:
+        return False
+    return True
+
+
+def install_mcp_services() -> None:
+    python = REPO_DIR / ".venv/bin/python"
+    if not python.exists():
+        raise RuntimeError(f"{python} is missing — run `uv sync` in {REPO_DIR}")
+    DATA_HOME.mkdir(parents=True, exist_ok=True)
+    domain = f"gui/{os.getuid()}"
+    for service in mcp_services():
+        target = f"{domain}/{service.label}"
+        content = mcp_service_plist(service)
+        loaded = subprocess.run(["launchctl", "print", target], capture_output=True).returncode == 0
+        if not (loaded and service.plist_path.exists() and service.plist_path.read_bytes() == content):
+            if loaded:
+                subprocess.run(["launchctl", "bootout", target], check=True, capture_output=True)
+            service.plist_path.write_bytes(content)
+            subprocess.run(["launchctl", "bootstrap", domain, str(service.plist_path)],
+                           check=True, capture_output=True, text=True)
+        deadline = time.monotonic() + 60
+        while not mcp_listening(service):
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"{service.label} is not listening on {service.url}; inspect {service.log}")
+            time.sleep(0.2)
+        print(f"✓ {service.name} MCP service: {service.url} ({service.label}, restarts if it dies)")
+
+
+def uninstall_mcp_services() -> None:
+    for service in mcp_services():
+        subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{service.label}"],
+                       capture_output=True, text=True)  # idempotent: ignore "not loaded"
+        service.plist_path.unlink(missing_ok=True)
+
+
+def _client_registration(client: str, name: str, url: str) -> tuple[list[str] | None, list[str]]:
+    """(remove, add) argv for one harness. `None`: its add replaces an existing entry."""
+    match client:
+        case "claude":
+            return (["claude", "mcp", "remove", "--scope", "user", name],
+                    ["claude", "mcp", "add", "--scope", "user", "--transport", "http", name, url])
+        case "codex":
+            return ["codex", "mcp", "remove", name], ["codex", "mcp", "add", name, "--url", url]
+        case "opencode":
+            return None, ["opencode", "mcp", "add", "--global", name, "--url", url]
+        case "pi":
+            return None, ["pi", "mcp", "add", name, "--url", url]
+    raise ValueError(client)
+
+
+def register_mcp_clients() -> None:
+    for service in mcp_services():
+        for client in service.clients:
+            if shutil.which(client) is None:
+                print(f"- {client} not installed: {service.name} not registered there")
+                continue
+            remove, add = _client_registration(client, service.name, service.url)
+            if remove:
+                subprocess.run(remove, capture_output=True, text=True)  # absent entry is fine
+            r = subprocess.run(add, capture_output=True, text=True)
+            if r.returncode != 0:
+                raise RuntimeError(f"`{' '.join(add[:3])}` failed: {r.stderr.strip()}")
+            print(f"✓ {service.name} registered with {client}: {service.url}")
+
+
+def unregister_mcp_clients() -> None:
+    for service in mcp_services():
+        for client in service.clients:
+            if shutil.which(client) is None:
+                continue
+            if client == "opencode":
+                config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "opencode/opencode.json"
+                document = json.loads(config.read_text())
+                if document.get("mcp", {}).get("servers", {}).pop(service.name, None) is not None:
+                    config.write_text(json.dumps(document, indent=2) + "\n")
+            else:
+                argv = ["pi", "mcp", "remove", service.name] if client == "pi" \
+                    else _client_registration(client, service.name, service.url)[0]
+                subprocess.run(argv, capture_output=True, text=True)  # absent entry is fine
+            print(f"✓ {service.name} unregistered from {client}")
+
+
+def install_mcp() -> None:
+    install_mcp_services()  # before registering: a registration must never point at nothing
+    register_mcp_clients()
+
+
+def uninstall_mcp() -> None:
+    unregister_mcp_clients()
+    uninstall_mcp_services()
+
+
+def cmd_mcp_install(args) -> int:
+    install_mcp()
+    return 0
+
+
+def cmd_mcp_uninstall(args) -> int:
+    uninstall_mcp()
+    return 0
 
 
 def _relink(link: Path, target: Path) -> None:
@@ -2220,16 +2389,7 @@ def cmd_setup(args) -> int:
     print(f"✓ CLI: {BIN_LINK} -> clync"
           + ("" if on_path else f"   ⚠ {BIN_LINK.parent} is NOT on your PATH"))
 
-    subprocess.run(["claude", "mcp", "remove", MCP_NAME], capture_output=True, text=True)
-    r = subprocess.run(
-        ["claude", "mcp", "add", "--scope", "user", MCP_NAME, "--",
-         "/bin/zsh", "-lc", 'exec uv run --project "$1" python "$1/mcp_server.py"',
-         MCP_NAME, str(REPO_DIR)],
-        capture_output=True, text=True,
-    )
-    if r.returncode != 0:
-        raise RuntimeError(f"`claude mcp add` failed: {r.stderr.strip()}")
-    print("✓ MCP server registered with Claude Code (user scope)")
+    install_mcp()
 
     cmd_install(args)  # launchd daily job (prints its own lines)
     if sys.platform == "darwin" and (REPO_DIR / "macos/ClyncNotifier.swift").exists():
@@ -2277,8 +2437,7 @@ def cmd_setup(args) -> int:
 def cmd_unsetup(args) -> int:
     """Remove every external artifact setup created (repo stays intact)."""
     cmd_uninstall(args)  # launchd
-    subprocess.run(["claude", "mcp", "remove", MCP_NAME], capture_output=True, text=True)
-    print(f"✓ MCP server '{MCP_NAME}' unregistered")
+    uninstall_mcp()
     for link in (BIN_LINK, SKILL_LINK, OPS_SKILL_LINK, CONNECT_SKILL_LINK):
         if link.is_symlink():
             link.unlink()
@@ -2710,6 +2869,11 @@ def main() -> int:
                         help="install the supervised database and daily launchd sync")
     sp.add_argument("--at", default="09:00", help="daily time HH:MM (default 09:00)")
     sp.set_defaults(func=cmd_install)
+
+    sub.add_parser("mcp-install", help="start the host-wide MCP servers under launchd and register them with every installed harness"
+                   ).set_defaults(func=cmd_mcp_install)
+    sub.add_parser("mcp-uninstall", help="unregister the MCP servers from every harness and stop them"
+                   ).set_defaults(func=cmd_mcp_uninstall)
 
     sub.add_parser("uninstall", help="remove launchd jobs and stop the database (keeps its data)"
                    ).set_defaults(func=cmd_uninstall)

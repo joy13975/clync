@@ -92,12 +92,9 @@ Let `<REPO>` be the resolved `clync` repository directory (parent of `clync` or 
    - auto-detects the matching AWS profile from `~/.aws/config` for the caller account (or the ARN's account when none was given);
    - runs a live SigV4 STS IAM handshake against `<LAMBDA_ARN>`;
    - saves `~/.local/share/clync/shares.json` (`0600`);
-   - registers the `clync-share` stdio MCP server in Claude Code (`--scope user`).
+   - registers the `clync-share` HTTP MCP server URL in Claude Code (`--scope user`). With no `clync` install, start one `clync-share serve` per host yourself (a launchd job or equivalent); `clync mcp-install` does this where `clync` is installed.
 
-3. **If the host uses Codex CLI or OpenCode instead of Claude Code**, register the MCP server command:
-   ```text
-   uvx --from "git+https://github.com/joy13975/clync#subdirectory=share-client" clync-share serve
-   ```
+3. **If the host uses Codex CLI or OpenCode instead of Claude Code**, register the server URL `http://127.0.0.1:54331/mcp` (`$CLYNC_SHARE_PORT`) as a streamable-HTTP MCP server.
 
 4. **Verify:**
    ```sh

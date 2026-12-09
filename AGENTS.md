@@ -81,9 +81,9 @@ This file is an index — the actual documentation lives in these:
 clync setup --claude-profile <ClaudeProfile> --chatgpt-profile <ChatGPTProfile>
 ```
 
-Installs deps, the `clync` CLI wrapper, the MCP registration, the daily launchd
-sync, and the `clync`, `clync-ops`, and `clync-connect` skills — all defined in
-this repo, symlinked/registered out. `clync unsetup` reverses it (keeps the
+Installs deps, the `clync` CLI wrapper, the host-wide MCP servers (launchd) and their
+registration with every installed harness, the daily launchd sync, and the `clync`,
+`clync-ops`, and `clync-connect` skills — all defined in this repo, symlinked/registered out. `clync unsetup` reverses it (keeps the
 store's cluster data).
 
 ## Orientation for editing here
@@ -107,6 +107,7 @@ store's cluster data).
 - **Config, not hardcoded:** `$CLYNC_CLAUDE_PROFILE` / `--claude-profile`,
   `$CLYNC_CHATGPT_PROFILE` / `--chatgpt-profile`, `$CLYNC_DATA_HOME`,
   `$CLYNC_CC_ROOT`, `$CLYNC_OPENCODE_CONFIG`, `$CLYNC_PG_BIN`/`$CLYNC_PG_PORT`/`$CLYNC_PG_DB`,
+  `$CLYNC_MCP_PORT`/`$CLYNC_SHARE_PORT`,
   `$CLYNC_RESOURCE_FRACTION`, `$CLYNC_EMBED_DEVICE`, `--org`; `cloud/deploy.py`
   takes every AWS setting as a flag.
 - **A sync shares the machine.** `clync.limit_resources()` caps every thread pool
