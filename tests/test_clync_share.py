@@ -1818,3 +1818,38 @@ def test_connect_auto_detects_aws_profile_by_account_and_prefers_poweruser(tmp_p
 
 
 
+
+
+def test_invoke_share_lambda_never_replays_a_signed_proof(monkeypatch):
+    """A dropped connection must surface at once: a transport retry would resend the same signed proof."""
+    import socket
+    import threading
+
+    seen: list[bytes] = []
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(5)
+
+    def serve():
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            seen.append(conn.recv(65536))
+            conn.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    monkeypatch.setenv("AWS_ENDPOINT_URL", f"http://127.0.0.1:{srv.getsockname()[1]}")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "example")
+    monkeypatch.setenv("AWS_CONFIG_FILE", "/dev/null")
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", "/dev/null")
+    try:
+        with pytest.raises(Exception):
+            clync_share_client.invoke_share_lambda(
+                "arn:aws:lambda:us-east-1:111122223333:function:clync-share-alice", "ingest", {}
+            )
+    finally:
+        srv.close()
+    assert len(seen) == 1

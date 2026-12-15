@@ -129,7 +129,7 @@ def invoke_share_lambda(
     region: str | None = None,
     read_timeout: int = 120,
 ) -> dict[str, Any]:
-    """Invoke a clync-share Lambda with a fresh SigV4 STS caller proof."""
+    """Invoke a clync-share Lambda with a fresh SigV4 STS caller proof; never retried, since a retry replays the same proof."""
     import boto3
     from botocore.config import Config
 
@@ -138,7 +138,7 @@ def invoke_share_lambda(
     session = boto3.Session(profile_name=profile, region_name=use_region)
     client = session.client(
         "lambda",
-        config=Config(read_timeout=max(60, int(read_timeout)), retries={"max_attempts": 1}),
+        config=Config(read_timeout=max(60, int(read_timeout)), retries={"max_attempts": 0}),
     )
     payload = {
         "action": action,

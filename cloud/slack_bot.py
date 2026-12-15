@@ -288,7 +288,7 @@ def _lambda_client(region: str) -> Any:
         _LAMBDA_CLIENT = boto3.client(
             "lambda",
             region_name=region,
-            config=Config(read_timeout=ASK_READ_TIMEOUT_SECS, retries={"max_attempts": 1}),
+            config=Config(read_timeout=ASK_READ_TIMEOUT_SECS, retries={"max_attempts": 0}),
         )
     return _LAMBDA_CLIENT
 
