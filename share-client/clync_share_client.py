@@ -120,6 +120,10 @@ def build_sts_proof(region: str, profile: str | None = None) -> dict[str, Any]:
     return {"url": url, "headers": dict(req.headers.items()), "region": region}
 
 
+class ShareDatabaseUnavailable(RuntimeError):
+    """The share's database cluster is stopped or starting; nothing can be read or pushed until it is back."""
+
+
 def invoke_share_lambda(
     lambda_arn: str,
     action: str,
@@ -152,6 +156,9 @@ def invoke_share_lambda(
     )
     raw = resp["Payload"].read().decode("utf-8")
     if resp.get("FunctionError"):
+        error = json.loads(raw)
+        if error.get("errorType") == "DatabaseUnavailable":
+            raise ShareDatabaseUnavailable(f"clync-share database unavailable: {error['errorMessage']}")
         raise RuntimeError(f"clync-share Lambda error ({resp['FunctionError']}): {raw}")
     data = json.loads(raw)
     if isinstance(data, dict) and data.get("error"):

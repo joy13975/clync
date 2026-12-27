@@ -315,6 +315,10 @@ def _embed_query(text: str) -> tuple[list[float], dict[int, float]]:
     return dense, weights
 
 
+class DatabaseUnavailable(RuntimeError):
+    """The db proxy found the database cluster stopped; the Lambda error type carries it to the client."""
+
+
 def _db(op: str, **args: Any) -> Any:
     """Run one db-proxy op, which sees ciphertext only. A function error raises."""
     global _LAMBDA_CLIENT
@@ -327,6 +331,9 @@ def _db(op: str, **args: Any) -> Any:
     resp = _LAMBDA_CLIENT.invoke(FunctionName=DBPROXY_ARN, Payload=json.dumps({"op": op, "args": args}).encode("utf-8"))
     body = resp["Payload"].read().decode("utf-8")
     if resp.get("FunctionError"):
+        error = json.loads(body)
+        if error.get("errorType") == DatabaseUnavailable.__name__:
+            raise DatabaseUnavailable(error["errorMessage"])
         raise RuntimeError(f"db proxy op {op!r} failed: {body}")
     return json.loads(body)
 

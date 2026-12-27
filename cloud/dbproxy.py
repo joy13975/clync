@@ -23,6 +23,11 @@ import store
 
 SCHEMA_IDENT_RE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 DOWNLOAD_TIMEOUT_SECS = 120
+STOPPED_CLUSTER_STATES = frozenset({"stopping", "stopped", "starting"})
+
+
+class DatabaseUnavailable(RuntimeError):
+    """The database cluster is stopped or starting, so no op can run until it is back."""
 
 _DB_TOKEN_CACHE: tuple[float, str] | None = None
 
@@ -45,16 +50,33 @@ def _connect() -> psycopg.Connection:
     host = os.environ["CLYNC_DB_HOST"]
     port = int(os.environ.get("CLYNC_DB_PORT", "5432"))
     user = os.environ["CLYNC_DB_USER"]
-    return psycopg.connect(
-        host=host,
-        port=port,
-        dbname=os.environ.get("CLYNC_DB_NAME", "clync"),
-        user=user,
-        password=_db_token(host, port, user, os.environ["AWS_REGION"]),
-        sslmode="require",
-        row_factory=dict_row,
-        options=f"-c search_path={schema},public",
-    )
+    try:
+        return psycopg.connect(
+            host=host,
+            port=port,
+            dbname=os.environ.get("CLYNC_DB_NAME", "clync"),
+            user=user,
+            password=_db_token(host, port, user, os.environ["AWS_REGION"]),
+            sslmode="require",
+            row_factory=dict_row,
+            options=f"-c search_path={schema},public",
+        )
+    except psycopg.OperationalError:
+        cluster = _cluster()
+        if cluster["Status"] in STOPPED_CLUSTER_STATES:
+            raise DatabaseUnavailable(
+                f"database cluster {cluster['DBClusterIdentifier']} is {cluster['Status']}"
+            ) from None
+        raise
+
+
+def _cluster() -> dict[str, Any]:
+    rds = boto3.client("rds", region_name=os.environ["AWS_REGION"])
+    resource_id = os.environ["CLYNC_DB_CLUSTER_RESOURCE_ID"]
+    [cluster] = rds.describe_db_clusters(Filters=[{"Name": "db-cluster-resource-id", "Values": [resource_id]}])[
+        "DBClusters"
+    ]
+    return cluster
 
 
 def _download_ndjson_gz(url: str) -> list[str]:

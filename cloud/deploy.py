@@ -738,7 +738,8 @@ def _dbproxy_role_policy(region: str, data_account_id: str, db_resource_id: str,
                 "Effect": "Allow",
                 "Action": ["rds-db:connect"],
                 "Resource": f"arn:aws:rds-db:{region}:{data_account_id}:dbuser:{db_resource_id}/{db_user}",
-            }
+            },
+            {"Effect": "Allow", "Action": ["rds:DescribeDBClusters"], "Resource": "*"},
         ],
     }
 
@@ -2375,6 +2376,7 @@ def cmd_deploy_data(args: argparse.Namespace) -> int:
                     "CLYNC_DB_PORT": str(args.db_port),
                     "CLYNC_DB_NAME": args.db_name,
                     "CLYNC_DB_USER": db_user,
+                    "CLYNC_DB_CLUSTER_RESOURCE_ID": args.db_resource_id,
                 }
             },
         },
@@ -4096,7 +4098,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "scope-decide":
         return cmd_scope_decide(args)
     if args.cmd == "push":
-        return cmd_push(args)
+        try:
+            return cmd_push(args)
+        except share_client.ShareDatabaseUnavailable as exc:
+            message = f"push skipped: {exc}; the next push resumes from the last saved batch"
+            print(f"WARNING: {message}", file=sys.stderr, flush=True)
+            if args.scheduled:
+                clync.notify(clync.NOTIFY_WARN, f"clync share push skipped ({args.owner})", message)
+            return 0
     if args.cmd == "daily-push-on":
         return cmd_daily_push_on(args)
     if args.cmd == "daily-push-off":

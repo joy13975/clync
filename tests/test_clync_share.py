@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import io
 import json
 import sys
 from datetime import datetime, timezone
@@ -1853,3 +1854,76 @@ def test_invoke_share_lambda_never_replays_a_signed_proof(monkeypatch):
     finally:
         srv.close()
     assert len(seen) == 1
+
+
+def _lambda_error_payload(exc: Exception) -> bytes:
+    """What the Lambda Python runtime returns for an unhandled exception."""
+    return json.dumps({"errorMessage": str(exc), "errorType": type(exc).__name__}).encode("utf-8")
+
+
+class _FunctionErrorLambda:
+    def __init__(self, payload: bytes):
+        self._payload = payload
+
+    def invoke(self, **_kw):
+        return {"FunctionError": "Unhandled", "Payload": io.BytesIO(self._payload)}
+
+
+def _proxy_facing_a_dead_connection(monkeypatch, cluster_status: str) -> None:
+    import psycopg
+
+    for name, value in {
+        "CLYNC_DB_SCHEMA": "clync_alice",
+        "CLYNC_DB_HOST": "db.example.com",
+        "CLYNC_DB_USER": "clync_alice",
+        "CLYNC_DB_CLUSTER_RESOURCE_ID": "cluster-EXAMPLE",
+        "AWS_REGION": "us-east-1",
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(dbproxy, "_db_token", lambda *a: "token")
+
+    def refuse(**_kw):
+        raise psycopg.OperationalError("server closed the connection unexpectedly")
+
+    monkeypatch.setattr(dbproxy.psycopg, "connect", refuse)
+
+    class _RDS:
+        def describe_db_clusters(self, Filters):
+            assert Filters == [{"Name": "db-cluster-resource-id", "Values": ["cluster-EXAMPLE"]}]
+            return {"DBClusters": [{"DBClusterIdentifier": "example-cluster", "Status": cluster_status}]}
+
+    monkeypatch.setattr(dbproxy.boto3, "client", lambda svc, **kw: _RDS())
+
+
+def test_a_stopped_database_reaches_the_push_client_as_unavailable_through_the_proxy_and_the_share_lambda(
+    monkeypatch, handler
+):
+    _proxy_facing_a_dead_connection(monkeypatch, "stopped")
+    with pytest.raises(Exception) as proxy_err:
+        dbproxy.lambda_handler({"op": "delete_units", "args": {"unit_ids": ["u1"]}}, None)
+
+    monkeypatch.setattr(handler, "_LAMBDA_CLIENT", _FunctionErrorLambda(_lambda_error_payload(proxy_err.value)))
+    with pytest.raises(Exception) as share_err:
+        handler._db("delete_units", unit_ids=["u1"])
+
+    class _Session:
+        def __init__(self, **_kw):
+            pass
+
+        def client(self, _svc, **_kw):
+            return _FunctionErrorLambda(_lambda_error_payload(share_err.value))
+
+    monkeypatch.setattr("boto3.Session", _Session)
+    monkeypatch.setattr(clync_share_client, "build_sts_proof", lambda *a, **k: {})
+    with pytest.raises(clync_share_client.ShareDatabaseUnavailable, match="example-cluster is stopped"):
+        clync_share_client.invoke_share_lambda(
+            "arn:aws:lambda:us-east-1:111122223333:function:clync-share-alice", "delete_units", {"unit_ids": ["u1"]}
+        )
+
+
+def test_a_connection_failure_on_a_running_database_stays_an_error(monkeypatch):
+    import psycopg
+
+    _proxy_facing_a_dead_connection(monkeypatch, "available")
+    with pytest.raises(psycopg.OperationalError, match="server closed"):
+        dbproxy.lambda_handler({"op": "delete_units", "args": {"unit_ids": ["u1"]}}, None)

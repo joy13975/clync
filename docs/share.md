@@ -405,7 +405,9 @@ Then tell the owner, in plain words, what it does and how to stop it:
   scope, topic decision and leftover hold, but it runs as the push-only profile from Step 3e.
 - It sends only what changed, and anything new that falls outside the scope or in a dropped topic stays out.
 - A push that fails (a deactivated key, a refused push, any error) raises the same alert as a failed sync and the
-  job exits non-zero; the log is `scheduled.log` in the data home (`clync status` shows its tail).
+  job exits non-zero; the log is `scheduled.log` in the data home (`clync status` shows its tail). A push that
+  finds the database cluster stopped, stopping or starting is skipped with a warning alert instead, and exits
+  zero; the next push resumes from the last saved batch.
 - Every push saves a summary in `share_last_sync_<owner>.json` in the data home and shows one line about it:
   what is in and out of scope, the leftovers held, and what was removed from the cloud copy.
   `uv run python cloud/deploy.py sync-report --owner <owner>` prints it as text: titles and origins of the

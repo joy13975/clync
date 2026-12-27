@@ -299,8 +299,8 @@ def test_share_role_may_invoke_only_the_owners_dbproxy_and_never_connect_to_the_
 def test_dbproxy_role_connects_as_the_owner_user_only_and_has_no_kms_access():
     policy = deploy._dbproxy_role_policy("us-east-1", ASKER_ACCOUNT, "cluster-ABC", "clync_alice")
 
-    assert _actions(policy) == ["rds-db:connect"]
-    assert [st["Resource"] for st in _statements(policy)] == [
+    assert sorted(_actions(policy)) == ["rds-db:connect", "rds:DescribeDBClusters"]
+    assert [st["Resource"] for st in _statements(policy) if "rds-db:connect" in st["Action"]] == [
         f"arn:aws:rds-db:us-east-1:{ASKER_ACCOUNT}:dbuser:cluster-ABC/clync_alice"
     ]
 
@@ -1748,3 +1748,18 @@ def test_a_failed_scheduled_push_does_not_announce_sync_ok(mixed_conversations, 
         deploy.cmd_push(args)
     assert alerts == []
     assert not deploy._sync_report_path("alice").exists()
+
+
+def test_a_push_while_the_database_is_stopped_warns_and_exits_zero(tmp_path, monkeypatch):
+    monkeypatch.setattr(deploy, "DATA_HOME", tmp_path)
+    alerts: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(deploy.clync, "notify", lambda level, title, message: alerts.append((level, title, message)))
+
+    def stopped(_args):
+        raise clync_share_client.ShareDatabaseUnavailable("database cluster example-cluster is stopped")
+
+    monkeypatch.setattr(deploy, "cmd_push", stopped)
+
+    assert deploy.main(["push", "--owner", "alice", "--scheduled"]) == 0
+    [(level, title, message)] = alerts
+    assert level == deploy.clync.NOTIFY_WARN and "alice" in title and "stopped" in message
