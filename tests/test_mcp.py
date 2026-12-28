@@ -46,8 +46,7 @@ def test_local_source_header_preserves_client_version(pg_test_db):
     ('search_sessions', {'query': 'iris'}, 'live_search', 'search_sessions', {}),
     ('read_session', {'reference': 'ref', 'anchor': 'anchor'}, 'live_search', 'read_session', {}),
     ('search_transcripts', {}, 'search', 'hybrid_search', []),
-    ('search_history', {}, 'mcp_server', '_recall', 'recall'),
-    ('search_insights', {}, 'mcp_server', '_recall', 'recall'),
+    ('search_history', {}, 'search', 'hybrid_search', []),
     ('get_conversation', {'uuid': 'unit'}, 'mcp_server', 'read_conversation', 'transcript'),
 ])
 def test_blocking_tools_leave_mcp_dispatch_responsive(
@@ -234,7 +233,6 @@ def test_archive_requests_serialize_without_consuming_live_capacity(monkeypatch)
 
     monkeypatch.setattr(mcp_server, '_prepare_archive', lambda: None)
     monkeypatch.setattr(search, 'hybrid_search', blocking('transcripts', []))
-    monkeypatch.setattr(mcp_server, '_recall', blocking('recall', 'recall'))
     monkeypatch.setattr(mcp_server, 'read_conversation', blocking('conversation', 'transcript'))
     monkeypatch.setattr(live_search, 'search_sessions', lambda *args, **kwargs: {'hits': []})
 
@@ -242,7 +240,7 @@ def test_archive_requests_serialize_without_consuming_live_capacity(monkeypatch)
         requests = [asyncio.create_task(mcp_server.mcp.call_tool(name, arguments))
                     for name, arguments in (
                         ('search_transcripts', {}), ('search_history', {}),
-                        ('search_insights', {}), ('get_conversation', {'uuid': 'unit'}))]
+                        ('get_conversation', {'uuid': 'unit'}))]
         try:
             async with asyncio.timeout(1):
                 while not entered:
@@ -253,7 +251,7 @@ def test_archive_requests_serialize_without_consuming_live_capacity(monkeypatch)
         finally:
             release.set()
             results = await asyncio.gather(*requests, return_exceptions=True)
-        assert len(entered) == 4
+        assert len(entered) == len(requests)
         assert not any(isinstance(result, BaseException) for result in results)
 
     asyncio.run(exercise())

@@ -326,26 +326,21 @@ def test_ingest_codex_follows_a_rollout_codex_compressed(pg_test_db, tmp_path, m
     import zstandard
 
     import clync
+    from tests.test_cc import stored_messages
     p = _seed_codex(tmp_path, monkeypatch, session_id="cdx-1")
     clync.ingest_codex(full=True)
-
-    def stored():
-        with clync.connect() as con:
-            return [tuple(r.values()) for r in con.execute(
-                "SELECT unit_id, msg_id, text FROM messages ORDER BY idx").fetchall()]
-
-    before = stored()
+    before = stored_messages()
     compressed = p.with_name(p.name + ".zst")
     compressed.write_bytes(zstandard.compress(p.read_bytes()))
     assert [f.name for f in codex.iter_session_files()] == [p.name]   # both on disk: read once
     p.unlink()
     stats = clync.ingest_codex()
     assert (stats["sessions_ingested"], stats["sessions_removed"], stats["sessions_in_db"]) == (1, 0, 1)
-    assert before and stored() == before
+    assert before and stored_messages() == before
 
     compressed.unlink()
     assert clync.ingest_codex()["sessions_in_db"] == 1
-    assert stored() == before
+    assert stored_messages() == before
 
 
 def test_ingest_codex_excludes_subagents_and_removes_stored_ones(pg_test_db, tmp_path, monkeypatch):

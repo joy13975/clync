@@ -142,7 +142,7 @@ _COMPRESSED = ".zst"
 
 def _open(path: Path):
     if path.suffix == _COMPRESSED:
-        import zstandard   # the standalone live CLI imports this module without the archive deps
+        import zstandard  # the standalone live CLI imports this module without the archive deps
         return zstandard.open(path, "rt", encoding="utf-8", errors="replace")
     return path.open(encoding="utf-8", errors="replace")
 

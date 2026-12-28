@@ -699,12 +699,11 @@ def hybrid_search(query: str = "", topk: int = TOPK, *, source: str = "all",
 
     (qd,), (qs,) = (query_embedding if query_embedding is not None
                     else _embed([query], max_length=QUERY_MAX_LENGTH))
-    qlang = _lang(query)
     try:
         qs_lit = _sparse_literal(qs)
     except ValueError:
         qs_lit = None
-    params: dict = {"qd": _dense_literal(qd), "qlang": qlang}
+    params: dict = {"qd": _dense_literal(qd)}
     if lang:
         params["lang"] = lang
     where = _facet_where(source, facets, since, until, params)
@@ -745,8 +744,7 @@ def hybrid_search(query: str = "", topk: int = TOPK, *, source: str = "all",
                    f.rrf * (1.0
                        + CASE WHEN c.updated_at IS NULL THEN 0
                               ELSE 0.10 * exp(-GREATEST(0, EXTRACT(EPOCH FROM (now() - c.updated_at)))
-                                              / (86400.0*180)) END
-                       + CASE WHEN c.lang = %(qlang)s THEN 0.05 ELSE 0 END) AS score
+                                              / (86400.0*180)) END) AS score
             FROM fused f JOIN chunks c ON c.chunk_id = f.chunk_id)""")
         cols = ("unit_id, unit_name, source, lang, text, sender,"
                 " msg_idx, chunk_idx, score, dense_sim")
@@ -764,6 +762,17 @@ def hybrid_search(query: str = "", topk: int = TOPK, *, source: str = "all",
     results = [_row_to_result(r) for r in rows]
     results.sort(key=lambda r: -r["score"])
     return results[:topk]
+
+
+def format_hit(r: dict, snippet_chars: int) -> str:
+    """One search result as text, the same for every surface that prints one. A browse
+    row has no matched message, so it has no sender, position or similarity."""
+    facts = [f"uuid={r['unit_id']}"]
+    if r["msg_idx"] is not None:
+        facts += [f"sender={r['sender']}", f"msg_idx={r['msg_idx']}",
+                  f"similarity={r['dense_sim']:.2f}"]
+    snippet = r["text"].replace("\n", " ")[:snippet_chars]
+    return f"- [{r['source']}] {r['unit_name'] or '(untitled)'} ({', '.join(facts)})\n  {snippet}"
 
 
 def _browse(topk, source, facets: dict, since, until, *, query: str) -> list[dict]:

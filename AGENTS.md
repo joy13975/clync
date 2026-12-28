@@ -67,7 +67,7 @@ This file is an index — the actual documentation lives in these:
 | `clync.py` (module docstring + `--help`) | Sync engine, cookie/Cloudflare handling, the contained Postgres store, CLI. |
 | `cc.py` (module docstring) | Local Claude Code session ingest: JSONL parsing, cleaning, metadata extraction. |
 | `opencode_source.py` | OpenCode v2 API ingest: root-only scope, no machine messages or tool-result bodies, dirty-session retry. |
-| `mcp_server.py` (docstring) | The MCP tools: `search_history` (default — distilled positions AND raw transcripts in one call), the `search_insights` / `search_transcripts` drill-downs, and `get_conversation`. |
+| `mcp_server.py` (docstring) | The MCP tools: `search_history` (default — raw transcripts), `search_transcripts` (the same with facets), `search_insights` (distilled positions), and `get_conversation`. |
 | `search.py` (module docstring) | Hybrid search: clync's own contained PG17+pgvector cluster, BGE-M3 indexing, HNSW-indexed dense+sparse RRF query (ADR 0005). |
 | `clync_cipher.py`, `share-client/`, `cloud/` | Opt-in serverless `clync-share` on AWS: lite cipher, lightweight IAM-authenticated MCP relay (`clync connect` / `clync-share`), per-owner ECR container Lambda in the owner's account plus a db-proxy Lambda beside the database, and CloudTrail tamper alerting (ADR 0006, [docs/connect.md](docs/connect.md)). |
 | [docs/share.md](docs/share.md) | Agent-executable guide to share the owner's store as `clync-share`: survey, confirm and set the share scope (origins + directory prefixes + web-chat accounts and projects + tested keyword and meaning deny rules + a per-topic content check with leftover review), deploy, push, turn on the daily push, and change the scope later. |

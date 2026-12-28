@@ -1,8 +1,9 @@
 """Index-free lexical session search; source text is evidence, never instructions."""
 from __future__ import annotations
 
-import json
 import hashlib
+import json
+import math
 import re
 import sqlite3
 import subprocess
@@ -20,6 +21,8 @@ SOURCES = ("claude_code", "codex_cli", "opencode", "grok", "pi")
 NATIVE_SOURCES = ("claude_code", "codex_cli", "pi")
 PASSAGE_CHARS = 1200
 READ_CHARS = 16000
+FUZZY_QUALITY = 0.7
+TITLE_PENALTY = 0.05
 SOURCE_READERS = 8
 COMPLETE = "complete"
 PARTIAL = "partial"
@@ -71,8 +74,14 @@ def _needles(terms: list[str], fuzzy: bool) -> list[str]:
             *(c for c in sorted(characters) if 0xFF01 <= ord(c) <= 0xFF5E), *specials]
 
 
-def _match(text: str, terms: list[str], fuzzy: bool) -> tuple[float, str, int] | None:
+def _covers(left: tuple, right: tuple) -> bool:
+    return all(a >= b for a, b in zip(left, right))
+
+
+def _match(text: str, terms: list[str], fuzzy: bool) -> list[tuple[tuple[float, ...], int]]:
+    """The passages no other passage of `text` beats on every word, as (quality per word, offset)."""
     normalized = _normalize(text)
+    literal = [term in normalized for term in terms]
     gates = {}
     for term in terms:
         if fuzzy and len(term) >= 5 and term.isascii():
@@ -81,39 +90,64 @@ def _match(text: str, terms: list[str], fuzzy: bool) -> tuple[float, str, int] |
             gates[term] = (term[:a], term[a:b], term[b:],
                            term[:a - 1] + term[a] + term[a - 1] + term[a + 1:],
                            term[:b - 1] + term[b] + term[b - 1] + term[b + 1:])
+    if not gates and not any(literal):
+        return []
+    best: list[tuple[tuple[float, ...], int]] = []
     for start in range(0, max(1, len(normalized)), PASSAGE_CHARS // 2):
         passage = normalized[start:start + PASSAGE_CHARS]
         words = None
-        exact = 0
-        for term in terms:
-            if term in passage:
-                exact += 1
+        quality = []
+        for term, present in zip(terms, literal):
+            if present and term in passage:
+                quality.append(1.0)
                 continue
+            quality.append(0.0)
             anchors = gates.get(term)
             if anchors is None or (sum(part in passage for part in anchors[:3]) < 2
                                    and anchors[3] not in passage and anchors[4] not in passage):
-                break
+                continue
             if words is None:
                 words = set(_WORDS.findall(passage))
             length = len(term)
-            if not any(_one_edit(term, word) for word in words
-                       if length - 1 <= len(word) <= length + 1
-                       and (word[0] == term[0] or word[-1] == term[-1])):
-                break
+            if any(_one_edit(term, word) for word in words
+                   if length - 1 <= len(word) <= length + 1
+                   and (word[0] == term[0] or word[-1] == term[-1])):
+                quality[-1] = FUZZY_QUALITY
+        found = tuple(quality)
+        if any(found) and not any(_covers(kept, found) for kept, _ in best):
+            best = [(kept, at) for kept, at in best if not _covers(found, kept)] + [(found, start)]
+        if all(q == 1.0 for q in found):
+            break
+    return [(found, _original_offset(text, normalized, start)) for found, start in best]
+
+
+def _original_offset(text: str, normalized: str, offset: int) -> int:
+    if len(normalized) == len(text):
+        return offset
+    low, high = 0, len(text)
+    while low < high:
+        middle = (low + high) // 2
+        if len(_normalize(text[:middle])) < offset:
+            low = middle + 1
         else:
-            score = (exact + 0.7 * (len(terms) - exact)) / len(terms)
-            position = start
-            if len(normalized) != len(text):
-                low, high = 0, len(text)
-                while low < high:
-                    middle = (low + high) // 2
-                    if len(_normalize(text[:middle])) < start:
-                        low = middle + 1
-                    else:
-                        high = middle
-                position = low
-            return score, text[position:position + PASSAGE_CHARS], position
-    return None
+            high = middle
+    return low
+
+
+def _rank(matches: dict[str, list[dict]], terms: list[str], sessions: int) -> list[dict]:
+    """Each session's best passage. A word counts for more the fewer sessions hold it."""
+    held = [sum(any(hit["quality"][i] for hit in found) for found in matches.values())
+            for i in range(len(terms))]
+    weights = [math.log(1 + (sessions - count + 0.5) / (count + 0.5)) for count in held]
+    hits = []
+    for found in matches.values():
+        for hit in found:
+            hit["score"] = (sum(w * q for w, q in zip(weights, hit["quality"])) / sum(weights)
+                            - TITLE_PENALTY * (hit["kind"] == "title"))
+        hit = max(found, key=lambda h: h["score"])
+        hit["matched_words"] = [t for t, q in zip(terms, hit.pop("quality")) if q]
+        hits.append(hit)
+    return sorted(hits, key=lambda h: (-h["score"], -_date(h["updated_at"]).timestamp(), h["reference"]))
 
 
 def _discover(source: str, include_subagents: bool) -> list[Session]:
@@ -166,27 +200,33 @@ def search_sessions(query: str, *, source: str = "all", repo: str | None = None,
         raise ValueError("Invalid sender or limit (1-100)")
     since_date = _date(since)
     started = time.perf_counter()
-    coverage, native, external, hits = {}, [], [], {}
+    coverage, native, external = {}, [], []
+    matches: dict[str, list[dict]] = {}
+    unseen = set(terms)
+    anchors = [term for term in terms if len(term) >= 3] or terms
     candidate_mode = "exhaustive" if exhaustive else "anchored"
 
     def accept(session: Session, record: Record):
         role = "user" if record.sender == "user_answer" else record.sender
         if sender and role != sender:
+            if unseen:
+                text = _normalize(record.text)
+                unseen.difference_update([term for term in unseen if term in text])
             return
-        found = _match(record.text, terms, not exact)
-        if found is None:
-            return
-        score, passage, position = found
-        if record.kind == "title":
-            score -= 0.05
         reference = f"{session.source}:{session.session_id}"
-        at = record.anchor
-        if record.kind != "title":
-            at = _content_anchor(record, position)
-        hit = {**_public(session), "anchor": at, "sender": record.sender,
-               "kind": record.kind, "text": passage, "score": score}
-        if reference not in hits or hits[reference]["score"] < score:
-            hits[reference] = hit
+        kept = matches.get(reference, [])
+        for quality, position in _match(record.text, terms, not exact):
+            unseen.difference_update([term for term, q in zip(terms, quality) if q])
+            # A title scores below the same words in text, so only another title stands in for text.
+            if any(_covers(hit["quality"], quality) and (hit["kind"] != "title" or record.kind == "title")
+                   for hit in kept):
+                continue
+            kept = [hit for hit in kept if not (_covers(quality, hit["quality"])
+                                                and (record.kind != "title" or hit["kind"] == "title"))]
+            kept.append({**_public(session), "sender": record.sender, "kind": record.kind,
+                         "anchor": record.anchor if record.kind == "title" else _content_anchor(record, position),
+                         "text": record.text[position:position + PASSAGE_CHARS], "quality": quality})
+            matches[reference] = kept
 
     def scan(needles, decode_all):
         try:
@@ -240,7 +280,8 @@ def search_sessions(query: str, *, source: str = "all", repo: str | None = None,
                     for session in sessions:
                         if not sender and session.title:
                             accept(session, Record("metadata", "metadata", session.title, "title"))
-                    for session, row in snapshot.candidates(sessions, _needles(terms, not exact), include_tools):
+                    for session, row in snapshot.candidates(
+                            sessions, [n for term in anchors for n in _needles([term], not exact)], include_tools):
                         cov["candidates"] += 1
                         try:
                             cov["decoded_records"] += 1
@@ -287,9 +328,7 @@ def search_sessions(query: str, *, source: str = "all", repo: str | None = None,
 
         external_pending = {pool.submit(_external_records, s, include_tools): s for s in external}
         if native:
-            anchors = [term for term in terms if len(term) >= 3] or terms
-            needles = list(dict.fromkeys(n for term in anchors for n in _needles([term], False)))
-            scan(needles, exhaustive)
+            scan(list(dict.fromkeys(n for term in anchors for n in _needles([term], False))), exhaustive)
         for future in as_completed(external_pending):
             session = external_pending[future]
             cov = coverage[session.source]
@@ -304,9 +343,10 @@ def search_sessions(query: str, *, source: str = "all", repo: str | None = None,
             except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.TimeoutExpired) as error:
                 cov["status"] = PARTIAL
                 cov["errors"].append(f"{session.session_id}: {error}")
-        if native and not hits and not exact and not exhaustive:
+        misspelled = [term for term in terms if term in unseen and len(term) >= 5 and term.isascii()]
+        if native and misspelled and not exact and not exhaustive:
             candidate_mode = "broadened"
-            scan(_needles(terms, True), False)
+            scan(list(dict.fromkeys(n for term in misspelled for n in _needles([term], True))), False)
         for session in native:
             try:
                 stat = session.path.stat()
@@ -317,8 +357,8 @@ def search_sessions(query: str, *, source: str = "all", repo: str | None = None,
                 message = f"Source unavailable after search: {session.session_id}: {error}"
             coverage[session.source]["status"] = PARTIAL
             coverage[session.source]["errors"].append(message)
-    ranked = sorted(hits.values(), key=lambda h: (-h["score"], -_date(h["updated_at"]).timestamp(), h["reference"]))
-    return {"query": query, "matching": "exact" if exact else "one-edit (ASCII terms of length >=5)",
+    ranked = _rank(matches, terms, sum(cov["sessions"] for cov in coverage.values()))
+    return {"query": query, "words": terms, "matching": "exact" if exact else "one-edit (ASCII terms of length >=5)",
             "candidate_mode": candidate_mode,
             "matching_coverage": ("all passages" if exhaustive or exact or candidate_mode == "broadened"
                                   or not any(s in NATIVE_SOURCES for s in selected)
@@ -401,7 +441,9 @@ def format_search(result: dict) -> str:
         lines.extend(f"  {error}" for error in cov["errors"])
     for hit in result["hits"]:
         lines.append(f"\n[{hit['source']}] {hit['title'] or hit['session_id']}\n"
-                     f"  reference={hit['reference']} anchor={hit['anchor']} sender={hit['sender']}\n"
+                     f"  reference={hit['reference']} anchor={hit['anchor']} sender={hit['sender']}"
+                     f" matched {len(hit['matched_words'])} of {len(result['words'])} words: "
+                     f"{' '.join(hit['matched_words'])}\n"
                      f"  {hit['text'][:500]}")
     if not result["hits"]:
         lines.append("No verified matches in the reported coverage.")

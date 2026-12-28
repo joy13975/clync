@@ -85,6 +85,8 @@ if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", PG_DB):
     raise SystemExit(f"invalid $CLYNC_PG_DB {PG_DB!r} — must match [A-Za-z_][A-Za-z0-9_]*")
 PG_USER = os.environ.get("USER", "postgres")
 PG_LOCALE = "en_US.UTF-8"
+# 1/32 of RAM (4 GB of 128) holds the whole index on a large Mac and spares a small one.
+PG_RAM_SHARE = 32
 
 # Share of the machine's CPUs a sync may take. The embedder is the heavy consumer
 # and sizes itself to the whole machine unless told otherwise.
@@ -122,8 +124,8 @@ AUTH_COOKIE_NAMES = ("sessionKey", "cf_clearance")
 REQUEST_PACING_S = 0.4  # polite gap between requests so a large sync isn't rate-limited
 DEFAULT_TOPK = 10       # SSOT for the default result count (CLI, MCP tool, search.TOPK)
 # SSOT for the `source` facet values (CLI argparse choices + search validation).
-# The Dream layer (ADR 0004) is reachable via source='dream' or the combined
-# `search_history` surface, never by accident: that keeps every pre-existing query's
+# The Dream layer (ADR 0004) is reachable via source='dream' or `search_insights`,
+# never by accident: that keeps every pre-existing query's
 # meaning intact AND makes non-circularity the default — the dig cannot retrieve its
 # own output.
 RAW_SOURCES = ("claude_ai", "claude_code", "codex_cli", "chatgpt", "artiport", "opencode", "pi")
@@ -566,8 +568,10 @@ def cluster_running() -> bool:
 
 
 def postgres_command() -> list[str]:
+    shared_buffers_mb = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // PG_RAM_SHARE // 2**20
     return [_pg("postgres"), "-D", str(PG_DATA), "-p", str(PG_PORT),
-            "-c", "listen_addresses=localhost", "-c", f"unix_socket_directories={PG_DIR}"]
+            "-c", "listen_addresses=localhost", "-c", f"unix_socket_directories={PG_DIR}",
+            "-c", f"shared_buffers={shared_buffers_mb}MB"]
 
 
 def start_cluster() -> None:
@@ -1741,11 +1745,7 @@ def cmd_search(args) -> int:
     if not results:
         print("(no matches)")
     for r in results:
-        snippet = r["text"].replace("\n", " ")[:200]
-        at = "" if r["msg_idx"] is None else f"  msg_idx={r['msg_idx']}"
-        who = "" if r["sender"] is None else f"  sender={r['sender']}"
-        print(f"\n• [{r['source']}] {r['unit_name'] or '(untitled)'}  "
-              f"[{r['unit_id']}]{who}{at}  score={r['score']:.4f}\n  {snippet}")
+        print("\n" + search.format_hit(r, 200))
     return 0
 
 

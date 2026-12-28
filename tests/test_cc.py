@@ -573,6 +573,12 @@ def test_get_conversation_rejects_an_unregistered_role(pg_test_db, tmp_path, mon
     assert "keep the retry, drop the clamp" not in out     # nothing was rendered
 
 
+def stored_messages():
+    with clync.connect() as con:
+        return [tuple(r.values()) for r in con.execute(
+            "SELECT unit_id, msg_id, text FROM messages ORDER BY idx").fetchall()]
+
+
 def test_ingest_cc_keeps_a_session_whose_transcript_is_gone(pg_test_db, tmp_path, monkeypatch):
     """Claude Code expires transcripts after 30 days; the archive must outlive them."""
     p = tmp_path / "proj" / "sess-1.jsonl"
@@ -580,15 +586,10 @@ def test_ingest_cc_keeps_a_session_whose_transcript_is_gone(pg_test_db, tmp_path
     monkeypatch.setattr(cc, "CC_ROOT", tmp_path)
     clync.ingest_cc(full=True)
 
-    def stored():
-        with clync.connect() as con:
-            return [tuple(r.values()) for r in con.execute(
-                "SELECT unit_id, msg_id, text FROM messages ORDER BY idx").fetchall()]
-
-    before = stored()
+    before = stored_messages()
     p.unlink()
     stats = clync.ingest_cc()
-    assert before and stored() == before
+    assert before and stored_messages() == before
     assert (stats["sessions_removed"], stats["sessions_in_db"]) == (0, 1)
 
 

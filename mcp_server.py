@@ -3,9 +3,8 @@ streamable HTTP on loopback by the one host-wide launchd service (`clync mcp-ins
 
 Read-only query layer over the contained Postgres store that `clync sync`
 populates (claude.ai + ChatGPT chats, local Claude Code + Codex CLI sessions,
-and project docs — ADR 0003). `search_history` is one faceted hybrid-search
-endpoint across all raw sources;
-`search_insights` is the dream-first surface over the DISTILLED layer (ADR 0004);
+and project docs — ADR 0003). `search_history` searches all raw sources and
+`search_transcripts` adds facets; `search_insights` covers the DISTILLED layer (ADR 0004);
 `get_conversation` returns a full transcript by unit id.
 
 Cancellation cannot interrupt an executing handler, so a hung handler can exhaust
@@ -115,9 +114,12 @@ def search_sessions(query: str, source: str = "all", repo: str | None = None,
     """Find LIVE coding sessions without archive access, sync or embeddings.
 
     Sources: all or comma-separated claude_code,codex_cli,opencode,grok,pi. Query is
-    lexical keywords in one passage; ASCII words of length >=5 tolerate one edit.
-    Default matches anchored records/titles, broadening on no hits. exhaustive=True
-    also finds fuzzy-only passages when anchored hits already exist; it costs more.
+    lexical keywords; ASCII words of length >=5 tolerate one edit. A session matches on any
+    of them: hits rank by the words sharing one passage, rare words counting most, and
+    `matched_words` names them, so judge a hit by which words it holds.
+    Default matches anchored records/titles, broadening for a word found nowhere.
+    exhaustive=True also finds fuzzy-only passages of a word anchored hits already contain;
+    it costs more.
     Primary conversation text only by default. include_tools adds reasoning/tool
     records, attributed separately. Pi user-role messages have unverified human origin:
     omit sender=user to include them. since uses source modification/update time.
@@ -161,8 +163,8 @@ def search_transcripts(
     per_unit: int = 1,
 ) -> str:
     """ARCHIVED RAW TRANSCRIPTS with facets. Use search_sessions for live coding
-    session finding without sync or embeddings. Use search_history for archived
-    transcripts AND the user's distilled positions together.
+    session finding without sync or embeddings. search_history is this without facets;
+    search_insights has the user's distilled positions.
 
     query: natural-language query (NOT an FTS expression). Empty => a recency
       browse of the units matching the facets.
@@ -187,7 +189,9 @@ def search_transcripts(
 
     Each hit reports `msg_idx`, its position in the unit. Pass that to
     `get_conversation(uuid, from_idx=, to_idx=)` to read the turns around it
-    instead of fetching the whole transcript.
+    instead of fetching the whole transcript. Hits are ordered best first, by meaning and
+    keywords together. `similarity` (0-1) is meaning alone: under 0.5 a hit is rarely
+    relevant, and 0.7 or more is a strong match.
     """
     _prepare_archive()
     try:
@@ -199,75 +203,43 @@ def search_transcripts(
         return f"Invalid query: {e}"
     if not results:
         return f"No matches for {query!r} (source={source})."
-    out = [f"{len(results)} match(es) for {query!r} (source={source}):\n"]
-    for r in results:
-        snippet = r["text"].replace("\n", " ")[:300]
-        # `sender` says WHOSE words the snippet is; `msg_idx` says where in the unit
-        # it sits, which is what lets a caller read around it. A browse row has
-        # neither.
-        who = f", sender={r['sender']}" if r["sender"] else ""
-        at = f", msg_idx={r['msg_idx']}" if r["msg_idx"] is not None else ""
-        out.append(
-            f"- [{r['source']}] {r['unit_name'] or '(untitled)'} "
-            f"(uuid={r['unit_id']}, lang={r['lang']}{who}{at}, score={r['score']:.4f})\n"
-            f"  {snippet}"
-        )
-    return "\n".join(out)
+    return "\n".join([f"{len(results)} match(es) for {query!r} (source={source}):\n",
+                      *(search.format_hit(r, 300) for r in results)])
 
 
 @_archive_workers.tool
-def search_history(query: str = "", topic: str | None = None,
-                   limit: int = DEFAULT_TOPK, as_of: str | None = None,
-                   include_evidence: bool = True) -> str:
-    """ARCHIVED RECALL for positions and web history — searches BOTH layers
-    in one call: their DISTILLED positions (what they concluded) and their RAW
-    transcripts (what was actually said, in claude.ai/ChatGPT chats and Claude
-    Code/Codex CLI/OpenCode/Pi sessions). Use it for "what do I think about X", "what did I decide about Y",
-    "where did I discuss Z". For live coding-session finding without sync or
-    embeddings, use search_sessions instead.
+def search_history(query: str = "", limit: int = DEFAULT_TOPK) -> str:
+    """ARCHIVED RECALL, the default first query: what was actually said across claude.ai
+    and ChatGPT chats and Claude Code/Codex CLI/OpenCode/Pi sessions. Use it for "what did
+    I decide about Y", "where did I discuss Z". For live coding-session finding without
+    sync or embeddings, use search_sessions instead.
 
-    Output is labelled sections (COVERAGE / INSIGHTS / RAW TRANSCRIPTS), never one
-    blended ranking, because a distilled claim and a transcript chunk are not ranked
-    on comparable scores. Read the labels: COVERAGE states what is NOT distilled and
-    must be relayed rather than silently omitted, and RAW hits are undistilled
-    transcript, NOT the user's settled position. Insights carry a stance tag — the
-    user's own assertion is not the same as something Claude once proposed.
-
-    Drill down only when this is not enough: `search_insights` for positions alone,
-    `search_transcripts` for faceted raw search (by repo, project, branch, date).
-
-    topic: restrict to one topic id (see `clync dream topics`); omitted => best-effort
-      match from the query.
-    as_of: ISO date (e.g. "2026-07-01") — the position(s) held AT that date rather
-      than the current ones.
+    Hits are undistilled transcript, NOT the user's settled position: check `sender`.
+    `search_transcripts` is this with facets (the user's own turns, repo, project, date)
+    and explains the output. `search_insights` holds distilled positions.
     """
-    return _recall(query, topic, limit, as_of, include_evidence, include_raw=True)
+    return search_transcripts(query, limit=limit)
 
 
 @_archive_workers.tool
 def search_insights(query: str = "", topic: str | None = None,
                     limit: int = DEFAULT_TOPK, as_of: str | None = None,
                     include_evidence: bool = True) -> str:
-    """DISTILLED POSITIONS ONLY — the drill-down for when `search_history` surfaced a
-    position and you want more of them without the transcript noise. Same claims,
-    same stance tags and citations, no RAW section.
+    """DISTILLED POSITIONS: what the user concluded, as claims with a stance tag and
+    citations. The user's own assertion is not the same as something Claude once proposed.
+    Relay COVERAGE: it states what is NOT distilled, and it is the only sign of a gap.
+    `search_history` finds what was said but not distilled.
 
-    Prefer `search_history` for a first query: skipping the transcripts means a
-    question the distilled layer does not cover yet returns nothing at all, and
-    COVERAGE is then the only thing telling you the gap is a gap.
+    topic: restrict to one topic id (see `clync dream topics`); omitted => best-effort
+      match from the query.
+    as_of: ISO date (e.g. "2026-07-01") — the position(s) held AT that date rather
+      than the current ones.
     """
-    return _recall(query, topic, limit, as_of, include_evidence, include_raw=False)
-
-
-def _recall(query, topic, limit, as_of, include_evidence, *, include_raw: bool) -> str:
-    """One body for both recall surfaces — they differ ONLY by include_raw, and two
-    copies of the error handling is where the two would drift."""
     _prepare_archive()
     con = connect()
     try:
         result = dream.recall(con, query, topic_id=topic, limit=limit, as_of=as_of,
-                              include_evidence=include_evidence,
-                              include_raw=include_raw)
+                              include_evidence=include_evidence, include_raw=False)
     # A bad topic id or an unparseable as_of is CORRECTABLE input, and the caller is a
     # model: it must get the same "here is what is wrong" string the sibling tool
     # returns for a bad facet, not an opaque exception. `ValueError` alone caught

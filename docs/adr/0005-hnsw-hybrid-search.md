@@ -124,3 +124,22 @@ Warm `search_history` p50 drops **4.3×** (743.7 ms → 174.5 ms) and max drops 
   HNSW indexes once (~8 min total on 200k chunks); subsequent runs are idempotent no-ops.
 - When Homebrew ships pgvector ≥ 0.8.4 for PG17 (or clync moves to PG18+), the stderr vacuum
   warning clears automatically without code changes.
+
+## Addendum (2026-12-28): exact scans retested on opened sessions
+
+Replayed 753 recorded searches whose caller went on to open a session, and counted how often
+that session was in the first ten results. Median time is given for two halves of the set: the
+query as first asked, and as reworded.
+
+| Variant | Opened session in top 10 | Median ms |
+| --- | ---: | ---: |
+| As shipped above | 436 | 78 / 65 |
+| **Without the same-language score bonus (shipped)** | **437** | **78 / 65** |
+| `EXACT_SELECTION_MAX = 60000` with an index on sender | 433 | 114 / 85 |
+| Exact scan for the whole keyword leg | 435 | 174 / 111 |
+
+Closer agreement with the exact oracle did not find more of what callers opened, so both exact
+variants were dropped. The bonus is gone because results are no worse without it.
+
+The cluster now sets `shared_buffers` from RAM (`clync.PG_RAM_SHARE`). At the 128 MB default,
+120 of these queries had a median of 144 ms, and 64 ms with 4 GB on a copy of the store.
