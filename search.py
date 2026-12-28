@@ -450,16 +450,8 @@ def build_index(full: bool = False) -> dict:
         now = datetime.now().astimezone().isoformat()
         for u in gone:
             con.execute("DELETE FROM chunks WHERE unit_id=%s", (u,))
-        for chunk_id in dropped:
+        for chunk_id in dropped.union(c["chunk_id"] for c in stale_chunks):
             con.execute("DELETE FROM chunks WHERE chunk_id=%s", (chunk_id,))
-        # Replace rather than upsert: a chunk id is stable, so its row is rewritten
-        # whole with the vectors that match the text now stored alongside them.
-        for c, d, s in zip(stale_chunks, dense, sparse):
-            con.execute("DELETE FROM chunks WHERE chunk_id=%s", (c["chunk_id"],))
-            con.execute(
-                f"INSERT INTO chunks ({cols}, dense, sparse) VALUES ({placeholders})",
-                tuple(c[k] for k in CHUNK_COLS)
-                + (_dense_literal(d), _sparse_literal(s)))
         for c in reposition:
             con.execute(
                 "UPDATE chunks SET sender=%s, msg_idx=%s, created_at=%s WHERE chunk_id=%s",
@@ -469,6 +461,12 @@ def build_index(full: bool = False) -> dict:
             first = (by_unit.get(u) or [{}])[0]
             con.execute(f"UPDATE chunks SET {assignments} WHERE unit_id=%s",
                         tuple(first.get(col) for col in _UNIT_COLS) + (u,))
+        # After the updates: a row they rewrite enters both HNSW indexes again.
+        for c, d, s in zip(stale_chunks, dense, sparse):
+            con.execute(
+                f"INSERT INTO chunks ({cols}, dense, sparse) VALUES ({placeholders})",
+                tuple(c[k] for k in CHUNK_COLS)
+                + (_dense_literal(d), _sparse_literal(s)))
         for u in gone:
             con.execute("DELETE FROM indexed_units WHERE unit_id=%s", (u,))
         # `refresh` is every unit whose metadata signature differs, new units included;
