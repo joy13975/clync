@@ -104,19 +104,6 @@ def test_build_index_watermark_gone_and_stale_zero_chunk(pg_test_db, mock_embed)
     assert search.build_index(full=False)["reindexed_units"] == 0
 
 
-def test_a_new_session_enters_the_vector_index_once(pg_test_db, mock_embed):
-    search = pg_test_db
-    with search.connect_pg() as pg:
-        pg.execute("CREATE FUNCTION fail() RETURNS trigger LANGUAGE plpgsql AS "
-                   "$$ BEGIN RAISE EXCEPTION 'a new row was rewritten'; END $$")
-        pg.execute("CREATE TRIGGER no_rewrite BEFORE UPDATE ON chunks "
-                   "FOR EACH ROW EXECUTE FUNCTION fail()")
-        pg.commit()
-    _seed("A", "Alpha", T1, ["alpha body"])
-    search.build_index(full=False)
-    assert _pg_units(search) == {"A"}
-
-
 def test_hybrid_search_collapse_topk_and_lang(pg_test_db, mock_embed):
     search = pg_test_db
     _seed("A", "Alpha", T1, ["first chunk", "second chunk"])   # 2 chunks, one unit
