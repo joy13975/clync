@@ -343,6 +343,40 @@ def test_ingest_codex_follows_a_rollout_codex_compressed(pg_test_db, tmp_path, m
     assert stored_messages() == before
 
 
+def test_ingest_codex_keeps_every_file_of_a_resumed_session(pg_test_db, tmp_path, monkeypatch):
+    """Codex writes `rollout-<time>-<session>_<part>` on resume; the part starts empty."""
+    import clync
+    base = _seed_codex(tmp_path, monkeypatch, session_id="cdx-1", name="rollout-1-cdx-1.jsonl")
+    part = base.with_name("rollout-2-cdx-1_b.jsonl")
+
+    def write_part(*texts):
+        _write_rollout(part, _rollout_lines(session_id="cdx-1")[:1] + [
+            _line(timestamp=f"2026-01-02T00:00:0{i}.000Z", type="response_item", payload={
+                "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]})
+            for i, text in enumerate(texts)])
+
+    def stored():
+        with clync.connect() as con:
+            unit = con.execute("SELECT title, created_at::date::text AS first, updated_at::date::text AS last, "
+                               "msg_count FROM units").fetchone()
+            rows = con.execute("SELECT idx, text FROM messages ORDER BY idx").fetchall()
+        assert [r["idx"] for r in rows] == list(range(unit["msg_count"]))
+        return [r["text"] for r in rows], (unit["title"], unit["first"], unit["last"])
+
+    clync.ingest_codex()
+    opening, _ = stored()
+    whole = ("how do I design X", "2026-01-01", "2026-01-02")
+    write_part("continue the plan")
+    clync.ingest_codex()
+    assert stored() == ([*opening, "continue the plan"], whole)
+    clync.ingest_codex(full=True)
+    assert stored() == ([*opening, "continue the plan"], whole)
+    base.unlink()
+    write_part("continue the plan", "now ship it")
+    clync.ingest_codex()
+    assert stored() == ([*opening, "continue the plan", "now ship it"], whole)
+
+
 def test_ingest_codex_excludes_subagents_and_removes_stored_ones(pg_test_db, tmp_path, monkeypatch):
     import clync
     p = _seed_codex(tmp_path, monkeypatch, session_id="cdx-child")

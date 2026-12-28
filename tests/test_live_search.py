@@ -141,6 +141,20 @@ def test_pending_codex_header_does_not_hide_other_sessions(native_roots):
     assert result["coverage"]["codex_cli"]["errors"]
 
 
+def test_a_resumed_codex_session_is_searched_and_read_in_every_file(native_roots):
+    _, root = native_roots
+    for name, text in (("1-s1", "Fuchsia cuttings"), ("2-s1_b", "Lobelia cuttings"), ("3-s1_c", "Begonia")):
+        events = [{"type": "session_meta", "payload": {"id": "s1", "source": "cli", "cwd": "/code/garden"}},
+                  {"type": "response_item", "payload": {"type": "message", "role": "user",
+                   "content": [{"type": "input_text", "text": text}]}}]
+        (root / "sessions" / f"rollout-{name}.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    for word in ("fuchsia", "lobelia", "begonia"):
+        hit, = live_search.search_sessions(word, source="codex_cli")["hits"]
+        assert hit["session_id"] == "s1"
+        read = live_search.read_session(hit["reference"], hit["anchor"])
+        assert word in read["records"][0]["text"].lower()
+
+
 def test_live_cli_does_not_need_ml_or_database(tmp_path):
     root = tmp_path / "native"
     (root / "project").mkdir(parents=True)

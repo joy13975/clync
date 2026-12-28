@@ -1065,11 +1065,33 @@ def _upsert_local_session(con, s, source: str, kind: str, *, raw: dict | None = 
     _replace_unit_messages(con, s.session_id, rows)
 
 
+def _upsert_codex_rollout(con, s, source: str, kind: str) -> None:
+    """Write one rollout file into its session, keeping what the session's other files hold."""
+    import codex
+    unit = con.execute("SELECT title, created_at, updated_at FROM units WHERE unit_id=%s",
+                       (s.session_id,)).fetchone()
+    others = [codex.CodexMessage(**r) for r in con.execute(
+        "SELECT msg_id, idx, sender, role_detail, text, embed_text, created_at FROM messages "
+        "WHERE unit_id=%s AND NOT starts_with(msg_id, %s) ORDER BY idx",
+        (s.session_id, f"{s.rollout_id}-")).fetchall()]
+    # Part ids are UUIDv7, so rollout ids sort by time, after the bare session id.
+    earlier = [m for m in others if m.msg_id.rpartition("-")[0] < s.rollout_id]
+    later = others[len(earlier):]
+    if earlier:
+        s.title, s.created_at = unit["title"], unit["created_at"]
+    if later:
+        s.updated_at = unit["updated_at"]
+    s.messages = [*earlier, *s.messages, *later]
+    for idx, message in enumerate(s.messages):
+        message.idx = idx
+    _upsert_local_session(con, s, source, kind)
+
+
 _UNSET = object()   # default out_of_scope_marker: a value no parser ever returns
 
 
 def _ingest_local(source: str, kind: str, iter_files, parse_session, full: bool,
-                  out_of_scope_marker: object = _UNSET) -> dict:
+                  out_of_scope_marker: object = _UNSET, store=_upsert_local_session) -> dict:
     """Shared incremental ingest for a local file-based source. Incremental by
     file mtime/size (the `cc_sync_state` watermark, partitioned by `source`);
     `full` re-parses every file. A session outlives its file: harnesses expire and
@@ -1109,7 +1131,7 @@ def _ingest_local(source: str, kind: str, iter_files, parse_session, full: bool,
             else:
                 session = parsed
             if session is not None:
-                _upsert_local_session(con, session, source, kind)
+                store(con, session, source, kind)
                 sessions += 1
             con.execute(
                 "INSERT INTO cc_sync_state (file_path, mtime, size, session_id, source, "
@@ -1148,7 +1170,7 @@ def ingest_codex(full: bool = False) -> dict:
     import codex
     return _ingest_local("codex_cli", "codex_session",
                          codex.iter_session_files, codex.parse_session, full,
-                         out_of_scope_marker=codex.OUT_OF_SCOPE)
+                         out_of_scope_marker=codex.OUT_OF_SCOPE, store=_upsert_codex_rollout)
 
 
 def ingest_pi(full: bool = False) -> dict:

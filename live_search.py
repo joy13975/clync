@@ -376,11 +376,11 @@ def read_session(reference: str, anchor: str, *, context: int = 3,
         raise ValueError("Invalid live session reference")
     if not 0 <= context <= 10:
         raise ValueError("Context must be between 0 and 10")
-    session = next((s for s in _discover(source, False) if s.session_id == sid), None)
-    if session is None:
-        session = next((s for s in _discover(source, True) if s.session_id == sid), None)
-    if session is None:
+    files = ([s for s in _discover(source, False) if s.session_id == sid]
+             or [s for s in _discover(source, True) if s.session_id == sid])
+    if not files:
         raise ValueError("Live session no longer exists")
+    session = files[0]
     text_offset = 0
     if anchor != "metadata":
         anchor, separator, position = anchor.rpartition("#")
@@ -400,6 +400,8 @@ def read_session(reference: str, anchor: str, *, context: int = 3,
         if anchor == "metadata":
             with session.path.open("rb") as stream:
                 at = live_files.anchor(0, stream.readline())
+        else:
+            session = next((s for s in files if live_files.holds(s, at)), session)
         window = live_files.read(session, at, context, include_tools,
                                  expected_hash=digest if anchor != "metadata" else None)
     else:

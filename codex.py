@@ -108,7 +108,7 @@ _LEADING_TAG = re.compile(r"<([A-Za-z0-9_-]+)")
 
 @dataclass
 class CodexMessage:
-    msg_id: str                # synthesized: f"{session_id}-{running_index}"
+    msg_id: str                # synthesized: f"{rollout_id}-{running_index}"
     idx: int
     sender: str                # one of cc.SENDER_ROLES' values, or NO_ORIGIN_SENDER
     role_detail: str           # "text" | "reasoning" | "tool_use:<name>" | "tool_result"
@@ -120,6 +120,7 @@ class CodexMessage:
 @dataclass
 class CodexSession:
     session_id: str
+    rollout_id: str
     title: str | None
     summary: str | None            # always None
     created_at: str | None
@@ -145,6 +146,12 @@ def _open(path: Path):
         import zstandard  # the standalone live CLI imports this module without the archive deps
         return zstandard.open(path, "rt", encoding="utf-8", errors="replace")
     return path.open(encoding="utf-8", errors="replace")
+
+
+def rollout_id(path: Path, session_id: str) -> str:
+    """Names one file of a session: a resumed one continues in `rollout-<time>-<session>_<part>`."""
+    part = path.name.partition(".")[0].partition("_")[2]
+    return f"{session_id}_{part}" if part else session_id
 
 
 def iter_session_files(root: Path | None = None) -> Iterator[Path]:
@@ -326,10 +333,8 @@ def parse_session(path: Path) -> CodexSession | _OutOfScope | None:
             or subagent_origin(meta_payload) is not None):
         return OUT_OF_SCOPE
 
-    # Single derivation of the session identity: it keys BOTH the msg_id prefix
-    # below and the returned CodexSession.session_id (== units.unit_id). Defining it
-    # once keeps those in lockstep.
     session_id = meta_payload.get("id") or path.name.partition(".")[0]
+    rollout = rollout_id(path, session_id)
 
     messages: list[CodexMessage] = []
     timestamps: list[str] = []
@@ -344,7 +349,7 @@ def parse_session(path: Path) -> CodexSession | _OutOfScope | None:
         if ts:
             timestamps.append(ts)
         messages.append(CodexMessage(
-            msg_id=f"{session_id}-{len(messages)}", idx=len(messages), sender=sender,
+            msg_id=f"{rollout}-{len(messages)}", idx=len(messages), sender=sender,
             role_detail=role_detail, text=text, created_at=ts,
             embed_text=_embed_text_for(role_detail)))
 
@@ -387,6 +392,7 @@ def parse_session(path: Path) -> CodexSession | _OutOfScope | None:
 
     return CodexSession(
         session_id=session_id,
+        rollout_id=rollout,
         title=title,
         summary=None,
         created_at=min(timestamps) if timestamps else None,

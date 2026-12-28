@@ -109,9 +109,10 @@ def sessions(source: str, include_subagents: bool) -> list[Session]:
         info = {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns,
                 "pending_tail": bool(tail_bytes and not tail_bytes.endswith(b"\n"))}
         session = Session(source, sid, title, cwd, timestamp, path, parent, info)
-        previous = found.get(sid)
+        key = codex.rollout_id(path, sid) if source == "codex_cli" else sid
+        previous = found.get(key)
         if previous is None or previous.updated_at < timestamp:
-            found[sid] = session
+            found[key] = session
     return list(found.values())
 
 
@@ -259,6 +260,15 @@ def candidates(sessions_: list[Session], needles: list[str], exhaustive: bool, a
                     if process.poll() is None:
                         process.terminate()
                         process.wait()
+
+
+def holds(session: Session, at: str) -> bool:
+    offset = at.partition(":")[0]
+    if not offset.isdecimal():
+        return False
+    with session.path.open("rb") as stream:
+        stream.seek(int(offset))
+        return at.startswith(anchor(int(offset), stream.readline()))
 
 
 def read(session: Session, at: str, context: int, include_tools: bool,
