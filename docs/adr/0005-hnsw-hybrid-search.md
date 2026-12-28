@@ -143,3 +143,18 @@ variants were dropped. The bonus is gone because results are no worse without it
 
 The cluster now sets `shared_buffers` from RAM (`clync.PG_RAM_SHARE`). At the 128 MB default,
 120 of these queries had a median of 144 ms, and 64 ms with 4 GB on a copy of the store.
+
+When a shortlist of 50 per leg yields fewer sessions than asked for, the query repeats at a depth
+of `ef_search`. Over 381 of these searches that cut results shorter than ten from 76 to 42, and
+no ranking count fell.
+
+Rebuild both HNSW indexes after a large import (`REINDEX INDEX CONCURRENTLY`). After one daily run
+added 29% more chunks, 60 queries at the shipped settings found this share of the true top 50:
+
+| Leg | After the import: mean / worst | After the rebuild: mean / worst |
+| --- | ---: | ---: |
+| Dense | 0.958 / 0.16 | 0.977 / 0.80 |
+| Sparse | 0.961 / 0.00 | 0.974 / 0.74 |
+
+Refreshing the metadata of new chunks writes them twice, and that stays: with a single write,
+`test_a_filtered_leg_still_fills_its_shortlist` found 24 to 38 of 50 rows in about half its runs.

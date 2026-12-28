@@ -35,7 +35,7 @@ CHUNK_CHARS = 2000
 CHUNK_OVERLAP = 200
 EMBED_CALL_TEXTS = 256       # texts per embed call (see `_embed`)
 RRF_K = 60
-PRE_TOPK = 50                # per-signal shortlist before fusion
+PRE_TOPK = 50                # per-signal shortlist before fusion, deepened when it yields too few units
 TOPK = DEFAULT_TOPK          # default result count (SSOT: clync.DEFAULT_TOPK)
 
 # ANN serving of the two legs (ADR 0005 has the measurements behind each value).
@@ -628,7 +628,7 @@ def _leg_ctes(where: str, exact: bool, with_sparse: bool) -> tuple[list[str], li
         f"""{name} AS (
             SELECT chunk_id, row_number() OVER (ORDER BY distance) rnk
             FROM (SELECT chunk_id, {distance} AS distance
-                  FROM chunks {where} ORDER BY distance LIMIT {PRE_TOPK}) shortlist)"""
+                  FROM chunks {where} ORDER BY distance LIMIT %(depth)s) shortlist)"""
         for name, distance in legs
     ]
     return ctes, [f"SELECT * FROM {name}" for name, _ in legs]
@@ -735,7 +735,7 @@ def hybrid_search(query: str = "", topk: int = TOPK, *, source: str = "all",
         ctes.append(f"""fused AS (
             SELECT chunk_id, SUM(1.0/({RRF_K}+rnk)) AS rrf
             FROM ({' UNION ALL '.join(unions)}) u GROUP BY chunk_id)""")
-        # Materializing `scored` (<= 2*PRE_TOPK rows) prevents enable_sort=off from
+        # Materializing `scored` (<= 2*depth rows) prevents enable_sort=off from
         # turning the outer WindowAgg into a full idx_chunks_unit scan on `chunks`.
         ctes.append("""scored AS MATERIALIZED (
             SELECT c.unit_id, c.unit_name, c.source, c.lang, c.text, c.sender,
@@ -758,7 +758,11 @@ def hybrid_search(query: str = "", topk: int = TOPK, *, source: str = "all",
             FROM scored{floor})""")
         sql = ("WITH " + ",\n".join(ctes)
                + f"\nSELECT {cols} FROM ranked WHERE rn <= %(per_unit)s")
-        rows = pg.execute(sql, params).fetchall()
+        # One long session can fill a shortlist, leaving fewer than `topk` rows.
+        for depth in (PRE_TOPK, HNSW_EF_SEARCH):
+            rows = pg.execute(sql, {**params, "depth": depth}).fetchall()
+            if len(rows) >= topk:
+                break
     results = [_row_to_result(r) for r in rows]
     results.sort(key=lambda r: -r["score"])
     return results[:topk]
