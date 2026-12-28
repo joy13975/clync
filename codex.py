@@ -1,7 +1,8 @@
 """OpenAI Codex CLI session ingest — pure parsing, cleaning, metadata (no DB).
 
 Reads local Codex CLI rollout files (`~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`
-and `~/.codex/archived_sessions/rollout-*.jsonl`) and turns each into a cleaned,
+and `~/.codex/archived_sessions/rollout-*.jsonl`, or the `.jsonl.zst` Codex replaces
+an old one with) and turns each into a cleaned,
 retrievable `CodexSession` (a `units` row + `messages` rows). The DB write lives
 in clync.py; this module is deliberately side-effect-free and unit-testable
 against real rollout bytes. Mirrors `cc.py` in structure and contracts.
@@ -12,8 +13,9 @@ Design:
 - **Scope:** interactive terminal sessions only — the originator dimension is
   decided by the `_SCOPE_ORIGINATORS` SSOT set (the analog of cc.py's
   `entrypoint == "cli"` gate). Every observed originator value has a documented
-  decision at that constant; out-of-scope rollouts are skipped *visibly* (a
-  distinct sentinel + a distinct ingest-stats counter), never silently dropped.
+  decision at that constant. Subagent rollouts are out of scope too. Out-of-scope
+  rollouts are skipped *visibly* (a distinct sentinel + a distinct ingest-stats
+  counter), never silently dropped.
 - **Message SSOT:** the ordered `response_item` stream (`message`, `reasoning`,
   `function_call`/`function_call_output`, `custom_tool_call`/`_output`). The
   `event_msg` stream is a display echo of the same content and is never read —
@@ -77,6 +79,13 @@ class _OutOfScope:
 
 OUT_OF_SCOPE = _OutOfScope()
 
+
+def subagent_origin(meta: dict):
+    """What `session_meta` says spawned this rollout, or None for a primary session."""
+    source = meta.get("source")
+    return source.get("subagent") if isinstance(source, dict) else None
+
+
 # Harness/tool-injected context that Codex prepends to (or fuses into) a
 # user-role turn — never something the human typed. Two shapes, both enumerated
 # from the real ~/.codex corpus: XML-ish wrappers keyed by TAG NAME (matched
@@ -128,16 +137,26 @@ class CodexSession:
 # --------------------------------------------------------------------------- #
 # Discovery
 # --------------------------------------------------------------------------- #
+_COMPRESSED = ".zst"
+
+
+def _open(path: Path):
+    if path.suffix == _COMPRESSED:
+        import zstandard   # the standalone live CLI imports this module without the archive deps
+        return zstandard.open(path, "rt", encoding="utf-8", errors="replace")
+    return path.open(encoding="utf-8", errors="replace")
+
+
 def iter_session_files(root: Path | None = None) -> Iterator[Path]:
     """Yield every rollout file under `root/sessions/**/` and
-    `root/archived_sessions/`, sorted within each subtree.
+    `root/archived_sessions/`, sorted within each subtree, and a compressed one only
+    when its plain original is gone.
 
     Reads the module `CODEX_ROOT` at call time when no root is given.
 
     Fails loud (raises, eagerly at call time) when the root is missing or not a
     directory: an unavailable source (unmounted volume, moved/renamed dir) must
-    NEVER read as "zero sessions" — consumers reconcile deletions from this
-    enumeration, so an ambiguous empty would purge the whole stored corpus. An
+    NEVER read as "zero sessions", which would look like a healthy sync. An
     existing-but-empty root (or a root missing one of the two subdirs) is a
     legitimate empty/partial result."""
     root = root or CODEX_ROOT
@@ -145,18 +164,17 @@ def iter_session_files(root: Path | None = None) -> Iterator[Path]:
         raise FileNotFoundError(
             f"Codex CLI session root unavailable: {root} "
             f"({'not a directory' if root.exists() else 'does not exist'}). "
-            "Refusing to treat a missing source as an empty corpus — deletion "
-            "reconciliation would purge every stored session. Restore the "
+            "Refusing to treat a missing source as an empty corpus. Restore the "
             "mount/path or set CLYNC_CODEX_ROOT; an existing empty directory is "
             "a valid empty corpus.")
 
     def _iter() -> Iterator[Path]:
-        sessions_dir = root / "sessions"
-        if sessions_dir.is_dir():
-            yield from sorted(sessions_dir.glob("**/rollout-*.jsonl"))
-        archived_dir = root / "archived_sessions"
-        if archived_dir.is_dir():
-            yield from sorted(archived_dir.glob("rollout-*.jsonl"))
+        for folder, pattern in ((root / "sessions", "**/rollout-*.jsonl"),
+                                (root / "archived_sessions", "rollout-*.jsonl")):
+            if folder.is_dir():
+                plain = set(folder.glob(pattern))
+                yield from sorted(plain | {p for p in folder.glob(pattern + _COMPRESSED)
+                                           if p.with_suffix("") not in plain})
 
     return _iter()
 
@@ -278,7 +296,8 @@ def parse_session(path: Path) -> CodexSession | _OutOfScope | None:
       - `CodexSession`  — an in-scope session with surviving content.
       - `OUT_OF_SCOPE`  — examined, but its originator is outside
                           `_SCOPE_ORIGINATORS` (desktop GUI, non-interactive
-                          exec, …); counted distinctly at ingest, never silent.
+                          exec, …) or it is a subagent's; counted distinctly at
+                          ingest, never silent.
       - `None`          — no session_meta, or no content survives cleaning.
     Malformed lines are skipped individually — both a JSON syntax error and a
     truncated/invalid UTF-8 tail (a session killed mid-write leaves one): the
@@ -287,7 +306,7 @@ def parse_session(path: Path) -> CodexSession | _OutOfScope | None:
     aborting the whole ingest. A file that is entirely unreadable (e.g. an I/O
     error) still raises."""
     lines: list[dict] = []
-    with path.open(encoding="utf-8", errors="replace") as fh:
+    with _open(path) as fh:
         for line in fh:
             line = line.strip()
             if not line:
@@ -303,13 +322,14 @@ def parse_session(path: Path) -> CodexSession | _OutOfScope | None:
     if meta is None:
         return None
     meta_payload = meta.get("payload") or {}
-    if meta_payload.get("originator") not in _SCOPE_ORIGINATORS:   # scope gate — see _SCOPE_ORIGINATORS
+    if (meta_payload.get("originator") not in _SCOPE_ORIGINATORS   # scope gate — see _SCOPE_ORIGINATORS
+            or subagent_origin(meta_payload) is not None):
         return OUT_OF_SCOPE
 
     # Single derivation of the session identity: it keys BOTH the msg_id prefix
-    # below and the returned CodexSession.session_id (== units.unit_id, the
-    # deletion-reconciliation join key). Defining it once keeps those in lockstep.
-    session_id = meta_payload.get("id") or path.stem
+    # below and the returned CodexSession.session_id (== units.unit_id). Defining it
+    # once keeps those in lockstep.
+    session_id = meta_payload.get("id") or path.name.partition(".")[0]
 
     messages: list[CodexMessage] = []
     timestamps: list[str] = []

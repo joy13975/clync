@@ -79,9 +79,8 @@ def sessions(source: str, include_subagents: bool) -> list[Session]:
                     datetime.fromtimestamp(stat.st_mtime, UTC).isoformat(), path,
                     metadata={"error": f"Missing or pending Codex session metadata: {path}"})
                 continue
-            origin = meta.get("source")
-            if isinstance(origin, dict) and "subagent" in origin:
-                child = origin["subagent"]
+            child = codex.subagent_origin(meta)
+            if child is not None:
                 parent = (child.get("thread_spawn", {}).get("parent_thread_id")
                           if isinstance(child, dict) else None) or "subagent"
             sid, cwd = meta["id"], meta.get("cwd", "")

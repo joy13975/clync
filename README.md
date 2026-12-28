@@ -24,6 +24,9 @@ find the session behind a fix, or revisit your reasoning with supporting transcr
 > separate subagent transcripts are also excluded. Connecting an MCP client
 > does not add its history to clync.
 
+An imported coding session stays searchable after its harness expires, compresses or deletes
+the transcript. A chat deleted on claude.ai or ChatGPT is removed at the next sync.
+
 ## Live session search
 
 Find current **Claude Code, Codex (CLI/Desktop), OpenCode v2, Pi, and Grok Build** sessions
@@ -92,7 +95,7 @@ files fail explicitly instead of being silently indexed as complete.
 > CPU/GPU resources. There is no full embedding opt-out: `sync --no-index` skips
 > indexing for that run only; scheduled sync still indexes.
 
-Requires **macOS**, Chrome signed into both web accounts, `uv`, Python 3.11+,
+Requires **macOS**, Chrome signed into both web accounts, `uv`, Python 3.11–3.14,
 Homebrew, and Claude Code. From the cloned repository:
 
 ```sh

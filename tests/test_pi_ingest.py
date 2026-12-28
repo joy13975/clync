@@ -101,7 +101,7 @@ def pi(tmp_path, monkeypatch):
     return module
 
 
-def test_pi_ingest_is_incremental_and_reconciles_only_pi(archive, pi):
+def test_pi_ingest_is_incremental_and_keeps_a_session_whose_file_is_gone(archive, pi):
     transcript = pi.PI_ROOT / "one.jsonl"
     transcript.write_text("Keep the heliotrope outdoors")
     with archive() as con:
@@ -121,9 +121,9 @@ def test_pi_ingest_is_incremental_and_reconciles_only_pi(archive, pi):
         assert tuple(message) == ("pi_user", transcript.read_text())
     assert clync.ingest_pi(full=True)["files_parsed"] == 1
     transcript.unlink()
-    assert clync.ingest_pi()["sessions_removed"] == 1
+    assert clync.ingest_pi()["sessions_removed"] == 0
     with archive() as con:
-        assert [r["unit_id"] for r in con.execute("SELECT unit_id FROM units").fetchall()] == ["other"]
+        assert {r["unit_id"] for r in con.execute("SELECT unit_id FROM units").fetchall()} == {"other", "pi:one"}
 
 
 def test_unconfigured_missing_default_is_reported_without_ingesting(archive, pi, capsys):

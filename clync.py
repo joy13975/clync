@@ -1068,39 +1068,40 @@ def _ingest_local(source: str, kind: str, iter_files, parse_session, full: bool,
                   out_of_scope_marker: object = _UNSET) -> dict:
     """Shared incremental ingest for a local file-based source. Incremental by
     file mtime/size (the `cc_sync_state` watermark, partitioned by `source`);
-    `full` re-parses every file. Also reconciles deletions WITHIN this source: a
-    file removed from disk loses its unit/messages and its watermark row (mirror
-    of the claude.ai upstream-deletion purge — never degrade silently to stale
-    data). An unavailable root raises (in `iter_files`, before any store
-    mutation) — a missing source is an error, never evidence of deletion. No
+    `full` re-parses every file. A session outlives its file: harnesses expire and
+    compress transcripts on their own, so a missing one is not a deletion (ADR 0003).
+    An unavailable root raises (in `iter_files`, before any store mutation). No
     network / cookies. Returns stats. Fails loud on a store error.
 
     `out_of_scope_marker` is the sentinel a parser returns for a file it examined
     but deliberately skipped by scope (e.g. codex.OUT_OF_SCOPE for a non-terminal
     originator). Those are watermarked (so they are not re-parsed every sync) but
-    counted on their OWN `out_of_scope` axis, NOT as ingested sessions — so a
+    counted on their OWN `out_of_scope` axis, NOT as ingested sessions, and a stored
+    session whose own file is now out of scope is removed — so a
     producer rename that pushes the whole corpus out of scope shows up as
     out_of_scope==files_parsed with sessions_ingested==0, never a silent healthy
     run. A source with no scope sentinel leaves the default (matches nothing)."""
     files = list(iter_files())  # raises on a missing root, before the store is touched
     con = connect()
-    # Only THIS source's watermarks — so a cross-source path never reads as
-    # "deleted" and gets its unit purged during reconciliation.
-    state = {r["file_path"]: (r["mtime"], r["size"]) for r in con.execute(
-        "SELECT file_path, mtime, size FROM cc_sync_state WHERE source=%s",
+    state = {r["file_path"]: r for r in con.execute(
+        "SELECT file_path, mtime, size, session_id FROM cc_sync_state WHERE source=%s",
         (source,)).fetchall()}
-    ingested = skipped = sessions = out_of_scope = 0
+    ingested = skipped = sessions = out_of_scope = removed = 0
     try:
         for path in files:
             st = path.stat()
             key = str(path)
-            if not full and state.get(key) == (st.st_mtime, st.st_size):
+            known = state.get(key)
+            if not full and known and (known["mtime"], known["size"]) == (st.st_mtime, st.st_size):
                 skipped += 1
                 continue
             parsed = parse_session(path)
             if parsed is out_of_scope_marker:      # examined, deliberately skipped by scope
                 out_of_scope += 1
                 session = None
+                if known and known["session_id"]:
+                    removed += con.execute("DELETE FROM units WHERE unit_id=%s AND source=%s",
+                                           (known["session_id"], source)).rowcount
             else:
                 session = parsed
             if session is not None:
@@ -1116,18 +1117,8 @@ def _ingest_local(source: str, kind: str, iter_files, parse_session, full: bool,
                  session.session_id if session else None, source, _now()))
             con.commit()
             ingested += 1
-        # Reconcile deletions WITHIN this source: drop watermark rows for files no
-        # longer on disk, then every unit of this kind left without ANY backing
-        # file (FK cascades its messages; build_index drops its chunks via `gone`).
-        on_disk = {str(p) for p in files}
-        dead_paths = [fp for fp in state if fp not in on_disk]
-        if dead_paths:
-            con.execute("DELETE FROM cc_sync_state WHERE file_path = ANY(%s)",
-                        (dead_paths,))
-        removed = len(con.execute(
-            "DELETE FROM units u WHERE u.kind=%s AND NOT EXISTS "
-            "(SELECT 1 FROM cc_sync_state s WHERE s.session_id = u.unit_id "
-            " AND s.source=%s) RETURNING u.unit_id", (kind, source)).fetchall())
+        con.execute("DELETE FROM cc_sync_state WHERE file_path = ANY(%s)",
+                    (sorted(state.keys() - {str(p) for p in files}),))
         con.commit()
         total = con.execute(
             "SELECT COUNT(*) FROM units WHERE source=%s", (source,)).fetchone()["count"]

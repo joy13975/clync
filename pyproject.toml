@@ -2,7 +2,7 @@
 name = "clync"
 version = "0.2.0"
 description = "Headless sync of claude.ai chats + local Claude Code sessions into a contained Postgres/pgvector store, hybrid-searchable over MCP."
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.15"
 # Archive dependencies; the standalone live CLI uses the standard library and rg.
 dependencies = [
     "boto3>=1.35",
@@ -15,6 +15,7 @@ dependencies = [
     # FlagEmbedding 1.x calls (observed crashing during the reranker ablation);
     # pin to 4.x, which also carries the BGE-M3 embedder used here.
     "transformers>=4.51,<5",
+    "zstandard>=0.23",
 ]
 
 [project.optional-dependencies]
