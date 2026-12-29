@@ -35,7 +35,7 @@ CHUNK_CHARS = 2000
 CHUNK_OVERLAP = 200
 EMBED_CALL_TEXTS = 256       # texts per embed call (see `_embed`)
 RRF_K = 60
-PRE_TOPK = 50                # per-signal shortlist before fusion, deepened when it yields too few units
+PRE_TOPK = 50                # per-signal shortlist before fusion
 TOPK = DEFAULT_TOPK          # default result count (SSOT: clync.DEFAULT_TOPK)
 
 # ANN serving of the two legs (ADR 0005 has the measurements behind each value).
