@@ -573,26 +573,24 @@ def test_get_conversation_rejects_an_unregistered_role(pg_test_db, tmp_path, mon
     assert "keep the retry, drop the clamp" not in out     # nothing was rendered
 
 
-def test_ingest_cc_reconciles_deleted_transcripts(pg_test_db, tmp_path, monkeypatch):
-    """A transcript deleted from disk must purge its unit, messages, and
-    watermark row on the next ingest — never silently persist as stale data."""
+def stored_messages():
+    with clync.connect() as con:
+        return [tuple(r.values()) for r in con.execute(
+            "SELECT unit_id, msg_id, text FROM messages ORDER BY idx").fetchall()]
+
+
+def test_ingest_cc_keeps_a_session_whose_transcript_is_gone(pg_test_db, tmp_path, monkeypatch):
+    """Claude Code expires transcripts after 30 days; the archive must outlive them."""
     p = tmp_path / "proj" / "sess-1.jsonl"
     _write_session(p, _cli_events())
     monkeypatch.setattr(cc, "CC_ROOT", tmp_path)
     clync.ingest_cc(full=True)
 
+    before = stored_messages()
     p.unlink()
     stats = clync.ingest_cc()
-    assert stats["sessions_removed"] == 1
-
-    con = clync.connect()
-    try:
-        for q in ("SELECT COUNT(*) n FROM units WHERE source='claude_code'",
-                  "SELECT COUNT(*) n FROM messages",
-                  "SELECT COUNT(*) n FROM cc_sync_state"):
-            assert con.execute(q).fetchone()["n"] == 0
-    finally:
-        con.close()
+    assert before and stored_messages() == before
+    assert (stats["sessions_removed"], stats["sessions_in_db"]) == (0, 1)
 
 
 def test_ingest_cc_missing_root_raises_and_store_untouched(pg_test_db, tmp_path, monkeypatch):

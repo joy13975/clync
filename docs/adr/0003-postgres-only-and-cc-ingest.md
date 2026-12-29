@@ -64,9 +64,9 @@ A single retrieval SSOT — **`units` + `messages` + `chunks`** — spans all so
   vector CTE with no join (exactly as `conv_name`/`lang`/`updated_at` already were).
 - `projects` (claude.ai project dimension) and `files` (attachment/image metadata)
   remain as auxiliary tables; `cc_sync_state` (file → mtime/size) drives cc
-  incrementality **and deletion reconciliation** (a transcript deleted from disk
-  purges its unit/messages/watermark, mirroring the claude.ai upstream-deletion
-  purge); `indexed_units` carries the per-unit content-signature watermark.
+  incrementality (superseded 2026-12-28: a transcript gone from disk no longer
+  purges its unit, because harnesses expire and compress transcripts on their own;
+  only a chat deleted upstream on claude.ai or ChatGPT does); `indexed_units` carries the per-unit content-signature watermark.
 
 ### 3. Claude Code metadata comes from authoritative event fields, never the folder name.
 

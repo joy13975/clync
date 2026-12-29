@@ -119,6 +119,15 @@ def test_hybrid_search_collapse_topk_and_lang(pg_test_db, mock_embed):
     assert [h["unit_id"] for h in ja] == ["J"]            # lang filter restricts
 
 
+def test_a_long_session_leaves_room_for_the_other_matches(pg_test_db, mock_embed):
+    search = pg_test_db
+    _seed("LONG", "Pelican", T1, [f"pelican note {i}" for i in range(120)])
+    _seed("B", "Beta", T1, ["one pelican among many other unrelated birds"])
+    _seed("C", "Gamma", T1, ["another pelican seen near some distant harbour"])
+    search.build_index(full=False)
+    assert {h["unit_id"] for h in search.hybrid_search("pelican", topk=3)} == {"LONG", "B", "C"}
+
+
 def test_faceted_source_repo_and_project(pg_test_db, mock_embed):
     search = pg_test_db
     _seed_project("p1", "Work", [("doc1", "audit.md", "example audit body")])

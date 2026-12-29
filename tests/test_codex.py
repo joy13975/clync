@@ -85,10 +85,11 @@ def _write_rollout(path, lines):
     path.write_text("\n".join(json.dumps(line) for line in lines), encoding="utf-8")
 
 
-def _rollout_lines(session_id="019b08b8-bfea-7542-af4d-8e75278b2251", originator="codex_cli_rs"):
+def _rollout_lines(session_id="019b08b8-bfea-7542-af4d-8e75278b2251", originator="codex_cli_rs",
+                   source="cli"):
     return [
         _line(timestamp="2026-01-01T00:00:00.000Z", type="session_meta", payload={
-            "id": session_id, "timestamp": "2026-01-01T00:00:00.000Z",
+            "id": session_id, "timestamp": "2026-01-01T00:00:00.000Z", "source": source,
             "cwd": "/Users/example/code/clync", "originator": originator,
             "cli_version": "0.66.0", "instructions": "repo guidelines..."}),
         _line(timestamp="2026-01-01T00:00:01.000Z", type="response_item", payload={
@@ -320,22 +321,70 @@ def test_ingest_codex_end_to_end(pg_test_db, tmp_path, monkeypatch):
     assert stats2["out_of_scope"] == 0
 
 
-def test_ingest_codex_reconciles_deleted_rollout(pg_test_db, tmp_path, monkeypatch):
+def test_ingest_codex_follows_a_rollout_codex_compressed(pg_test_db, tmp_path, monkeypatch):
+    """Codex replaces an old rollout with `.jsonl.zst`; the session must stay whole."""
+    import zstandard
+
     import clync
+    from tests.test_cc import stored_messages
     p = _seed_codex(tmp_path, monkeypatch, session_id="cdx-1")
     clync.ingest_codex(full=True)
-
+    before = stored_messages()
+    compressed = p.with_name(p.name + ".zst")
+    compressed.write_bytes(zstandard.compress(p.read_bytes()))
+    assert [f.name for f in codex.iter_session_files()] == [p.name]   # both on disk: read once
     p.unlink()
     stats = clync.ingest_codex()
-    assert stats["sessions_removed"] == 1
+    assert (stats["sessions_ingested"], stats["sessions_removed"], stats["sessions_in_db"]) == (1, 0, 1)
+    assert before and stored_messages() == before
 
-    con = clync.connect()
-    try:
-        for q in ("SELECT COUNT(*) n FROM units WHERE source='codex_cli'",
-                  "SELECT COUNT(*) n FROM cc_sync_state WHERE source='codex_cli'"):
-            assert con.execute(q).fetchone()["n"] == 0
-    finally:
-        con.close()
+    compressed.unlink()
+    assert clync.ingest_codex()["sessions_in_db"] == 1
+    assert stored_messages() == before
+
+
+def test_ingest_codex_keeps_every_file_of_a_resumed_session(pg_test_db, tmp_path, monkeypatch):
+    """Codex writes `rollout-<time>-<session>_<part>` on resume; the part starts empty."""
+    import clync
+    base = _seed_codex(tmp_path, monkeypatch, session_id="cdx-1", name="rollout-1-cdx-1.jsonl")
+    part = base.with_name("rollout-2-cdx-1_b.jsonl")
+
+    def write_part(*texts):
+        _write_rollout(part, _rollout_lines(session_id="cdx-1")[:1] + [
+            _line(timestamp=f"2026-01-02T00:00:0{i}.000Z", type="response_item", payload={
+                "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]})
+            for i, text in enumerate(texts)])
+
+    def stored():
+        with clync.connect() as con:
+            unit = con.execute("SELECT title, created_at::date::text AS first, updated_at::date::text AS last, "
+                               "msg_count FROM units").fetchone()
+            rows = con.execute("SELECT idx, text FROM messages ORDER BY idx").fetchall()
+        assert [r["idx"] for r in rows] == list(range(unit["msg_count"]))
+        return [r["text"] for r in rows], (unit["title"], unit["first"], unit["last"])
+
+    clync.ingest_codex()
+    opening, _ = stored()
+    whole = ("how do I design X", "2026-01-01", "2026-01-02")
+    write_part("continue the plan")
+    clync.ingest_codex()
+    assert stored() == ([*opening, "continue the plan"], whole)
+    clync.ingest_codex(full=True)
+    assert stored() == ([*opening, "continue the plan"], whole)
+    base.unlink()
+    write_part("continue the plan", "now ship it")
+    clync.ingest_codex()
+    assert stored() == ([*opening, "continue the plan", "now ship it"], whole)
+
+
+def test_ingest_codex_excludes_subagents_and_removes_stored_ones(pg_test_db, tmp_path, monkeypatch):
+    import clync
+    p = _seed_codex(tmp_path, monkeypatch, session_id="cdx-child")
+    assert clync.ingest_codex()["sessions_in_db"] == 1       # stored before the exclusion existed
+    _write_rollout(p, _rollout_lines(session_id="cdx-child", source={
+        "subagent": {"thread_spawn": {"parent_thread_id": "cdx-1"}}}))
+    stats = clync.ingest_codex()
+    assert (stats["out_of_scope"], stats["sessions_removed"], stats["sessions_in_db"]) == (1, 1, 0)
 
 
 def test_ingest_codex_missing_root_raises_and_store_untouched(pg_test_db, tmp_path, monkeypatch):
@@ -357,47 +406,6 @@ def test_ingest_codex_missing_root_raises_and_store_untouched(pg_test_db, tmp_pa
                            ).fetchone()["n"] == 1
     finally:
         con.close()
-
-
-def test_local_sources_reconcile_independently(pg_test_db, tmp_path, monkeypatch):
-    """The `source` column partitions the shared cc_sync_state watermark: deleting
-    a Claude Code transcript must NOT purge Codex units (and vice versa). Without
-    the partition, one source's on-disk file set would mark the OTHER source's
-    watermark rows 'deleted' and cascade-purge its units."""
-    import cc
-    import clync
-    from tests.test_cc import _cli_events, _write_session
-
-    cc_root = tmp_path / "cc"
-    cc_file = cc_root / "proj" / "sess-1.jsonl"
-    _write_session(cc_file, _cli_events())
-    monkeypatch.setattr(cc, "CC_ROOT", cc_root)
-    codex_root = tmp_path / "codex"
-    _write_rollout(codex_root / "sessions" / "2026" / "01" / "01" / "rollout-a.jsonl",
-                   _rollout_lines(session_id="cdx-1"))
-    monkeypatch.setattr(codex, "CODEX_ROOT", codex_root)
-
-    clync.ingest_cc(full=True)
-    clync.ingest_codex(full=True)
-
-    def _counts():
-        con = clync.connect()
-        try:
-            return (con.execute("SELECT COUNT(*) n FROM units WHERE source='claude_code'"
-                                ).fetchone()["n"],
-                    con.execute("SELECT COUNT(*) n FROM units WHERE source='codex_cli'"
-                                ).fetchone()["n"])
-        finally:
-            con.close()
-
-    assert _counts() == (1, 1)
-
-    # Delete the CC transcript and re-ingest BOTH: the CC unit is reconciled away,
-    # the Codex unit is untouched — the two reconciliations never cross sources.
-    cc_file.unlink()
-    assert clync.ingest_cc()["sessions_removed"] == 1
-    assert clync.ingest_codex()["sessions_removed"] == 0
-    assert _counts() == (0, 1)
 
 
 def test_cc_sync_state_source_migration_backfills_and_drops_default(pg_test_db):

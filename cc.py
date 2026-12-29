@@ -159,17 +159,14 @@ def iter_session_files(root: Path | None = None) -> Iterator[Path]:
 
     Fails loud (raises, eagerly at call time) when the root is missing or not a
     directory: an unavailable source (unmounted volume, moved/renamed dir) must
-    NEVER read as "zero transcripts" — consumers reconcile deletions from this
-    enumeration, so an ambiguous empty would purge the whole stored corpus. An
-    existing-but-empty root is a legitimate empty result (a genuine
-    delete-everything)."""
+    NEVER read as "zero transcripts", which would look like a healthy sync. An
+    existing-but-empty root is a legitimate empty result."""
     root = root or CC_ROOT
     if not root.is_dir():
         raise FileNotFoundError(
             f"Claude Code transcript root unavailable: {root} "
             f"({'not a directory' if root.exists() else 'does not exist'}). "
-            "Refusing to treat a missing source as an empty corpus — deletion "
-            "reconciliation would purge every stored session. Restore the "
+            "Refusing to treat a missing source as an empty corpus. Restore the "
             "mount/path or set CLYNC_CC_ROOT; an existing empty directory is "
             "a valid empty corpus.")
 

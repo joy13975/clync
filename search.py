@@ -628,7 +628,7 @@ def _leg_ctes(where: str, exact: bool, with_sparse: bool) -> tuple[list[str], li
         f"""{name} AS (
             SELECT chunk_id, row_number() OVER (ORDER BY distance) rnk
             FROM (SELECT chunk_id, {distance} AS distance
-                  FROM chunks {where} ORDER BY distance LIMIT {PRE_TOPK}) shortlist)"""
+                  FROM chunks {where} ORDER BY distance LIMIT %(depth)s) shortlist)"""
         for name, distance in legs
     ]
     return ctes, [f"SELECT * FROM {name}" for name, _ in legs]
@@ -699,12 +699,11 @@ def hybrid_search(query: str = "", topk: int = TOPK, *, source: str = "all",
 
     (qd,), (qs,) = (query_embedding if query_embedding is not None
                     else _embed([query], max_length=QUERY_MAX_LENGTH))
-    qlang = _lang(query)
     try:
         qs_lit = _sparse_literal(qs)
     except ValueError:
         qs_lit = None
-    params: dict = {"qd": _dense_literal(qd), "qlang": qlang}
+    params: dict = {"qd": _dense_literal(qd)}
     if lang:
         params["lang"] = lang
     where = _facet_where(source, facets, since, until, params)
@@ -736,7 +735,7 @@ def hybrid_search(query: str = "", topk: int = TOPK, *, source: str = "all",
         ctes.append(f"""fused AS (
             SELECT chunk_id, SUM(1.0/({RRF_K}+rnk)) AS rrf
             FROM ({' UNION ALL '.join(unions)}) u GROUP BY chunk_id)""")
-        # Materializing `scored` (<= 2*PRE_TOPK rows) prevents enable_sort=off from
+        # Materializing `scored` (<= 2*depth rows) prevents enable_sort=off from
         # turning the outer WindowAgg into a full idx_chunks_unit scan on `chunks`.
         ctes.append("""scored AS MATERIALIZED (
             SELECT c.unit_id, c.unit_name, c.source, c.lang, c.text, c.sender,
@@ -745,8 +744,7 @@ def hybrid_search(query: str = "", topk: int = TOPK, *, source: str = "all",
                    f.rrf * (1.0
                        + CASE WHEN c.updated_at IS NULL THEN 0
                               ELSE 0.10 * exp(-GREATEST(0, EXTRACT(EPOCH FROM (now() - c.updated_at)))
-                                              / (86400.0*180)) END
-                       + CASE WHEN c.lang = %(qlang)s THEN 0.05 ELSE 0 END) AS score
+                                              / (86400.0*180)) END) AS score
             FROM fused f JOIN chunks c ON c.chunk_id = f.chunk_id)""")
         cols = ("unit_id, unit_name, source, lang, text, sender,"
                 " msg_idx, chunk_idx, score, dense_sim")
@@ -760,10 +758,25 @@ def hybrid_search(query: str = "", topk: int = TOPK, *, source: str = "all",
             FROM scored{floor})""")
         sql = ("WITH " + ",\n".join(ctes)
                + f"\nSELECT {cols} FROM ranked WHERE rn <= %(per_unit)s")
-        rows = pg.execute(sql, params).fetchall()
+        # One long session can fill a shortlist, leaving fewer than `topk` rows.
+        for depth in (PRE_TOPK, HNSW_EF_SEARCH):
+            rows = pg.execute(sql, {**params, "depth": depth}).fetchall()
+            if len(rows) >= topk:
+                break
     results = [_row_to_result(r) for r in rows]
     results.sort(key=lambda r: -r["score"])
     return results[:topk]
+
+
+def format_hit(r: dict, snippet_chars: int) -> str:
+    """One search result as text, the same for every surface that prints one. A browse
+    row has no matched message, so it has no sender, position or similarity."""
+    facts = [f"uuid={r['unit_id']}"]
+    if r["msg_idx"] is not None:
+        facts += [f"sender={r['sender']}", f"msg_idx={r['msg_idx']}",
+                  f"similarity={r['dense_sim']:.2f}"]
+    snippet = r["text"].replace("\n", " ")[:snippet_chars]
+    return f"- [{r['source']}] {r['unit_name'] or '(untitled)'} ({', '.join(facts)})\n  {snippet}"
 
 
 def _browse(topk, source, facets: dict, since, until, *, query: str) -> list[dict]:

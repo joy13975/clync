@@ -36,7 +36,7 @@ def test_live_fuzzy_evidence_read_and_append(native_roots):
     path = write_cc(root, "fruit", ["Choose apricot orchards", "Irrigation timer reset"])
     write_cc(root, "noise", ["apricot facts", "orchards on another continent"])
     result = live_search.search_sessions("aprcot orchrads", source="claude_code")
-    assert [h["session_id"] for h in result["hits"]] == ["fruit"]
+    assert [h["session_id"] for h in result["hits"]] == ["fruit", "noise"]
     hit = result["hits"][0]
     assert "Choose apricot orchards" in hit["text"]
     read = live_search.read_session(hit["reference"], hit["anchor"], context=1)
@@ -46,6 +46,30 @@ def test_live_fuzzy_evidence_read_and_append(native_roots):
             "content": [{"type": "text", "text": "Trellis cable replaced"}]}}) + "\n")
     assert live_search.search_sessions("trellis cable", source="claude_code")["hits"]
     assert live_search.search_sessions("apricot", source="claude_code", repo="elsewhere")["hits"] == []
+
+
+def test_partial_matches_rank_by_the_rarest_words_and_name_them(native_roots):
+    root, _ = native_roots
+    for i in range(6):
+        write_cc(root, f"common{i}", ["please check the garden plan"])
+    write_cc(root, "rare", ["the heliotrope order arrived"])
+    write_cc(root, "split", ["heliotrope", "x " * live_search.PASSAGE_CHARS + "trellis"])
+    result = live_search.search_sessions("please check the heliotrope trellis plan", source="claude_code")
+    ranked = [(h["session_id"], h["matched_words"]) for h in result["hits"]]
+    assert dict(ranked)["rare"] == ["the", "heliotrope"]
+    assert dict(ranked)["split"] == ["trellis"]             # its rarest word; the words share no passage
+    assert {sid for sid, _ in ranked[:2]} == {"rare", "split"}
+    assert dict(ranked)["common0"] == ["please", "check", "the", "plan"]
+    assert "2 of 6 words" in live_search.format_search(result)
+
+
+def test_a_misspelled_word_is_found_although_another_word_matches_elsewhere(native_roots):
+    root, _ = native_roots
+    write_cc(root, "wanted", ["Heliotrope seedlings moved"])
+    write_cc(root, "other", ["the garden plan"])
+    hits = live_search.search_sessions("heliotorpe plan", source="claude_code")["hits"]
+    assert {h["session_id"]: h["matched_words"] for h in hits} == {
+        "wanted": ["heliotorpe"], "other": ["plan"]}
 
 
 def test_noise_unicode_scope_and_unavailable(native_roots):
@@ -115,6 +139,20 @@ def test_pending_codex_header_does_not_hide_other_sessions(native_roots):
     result = live_search.search_sessions("caladium bracket", source="codex_cli")
     assert [h["session_id"] for h in result["hits"]] == ["healthy"]
     assert result["coverage"]["codex_cli"]["errors"]
+
+
+def test_a_resumed_codex_session_is_searched_and_read_in_every_file(native_roots):
+    _, root = native_roots
+    for name, text in (("1-s1", "Fuchsia cuttings"), ("2-s1_b", "Lobelia cuttings"), ("3-s1_c", "Begonia")):
+        events = [{"type": "session_meta", "payload": {"id": "s1", "source": "cli", "cwd": "/code/garden"}},
+                  {"type": "response_item", "payload": {"type": "message", "role": "user",
+                   "content": [{"type": "input_text", "text": text}]}}]
+        (root / "sessions" / f"rollout-{name}.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    for word in ("fuchsia", "lobelia", "begonia"):
+        hit, = live_search.search_sessions(word, source="codex_cli")["hits"]
+        assert hit["session_id"] == "s1"
+        read = live_search.read_session(hit["reference"], hit["anchor"])
+        assert word in read["records"][0]["text"].lower()
 
 
 def test_live_cli_does_not_need_ml_or_database(tmp_path):

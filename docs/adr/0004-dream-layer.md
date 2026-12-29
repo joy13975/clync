@@ -524,6 +524,11 @@ is re-derived rather than silently resting on stale evidence.
 
 ### D8. Retrieval: an explicit dream-first surface, not a score fudge
 
+**Revised 2026-12-28.** `search_history` returns raw transcripts only; positions come from
+`search_insights`. Distillation can be switched off, and the combined answer then put ageing
+positions ahead of current transcripts. The 2026-07-28 concern still holds for a caller who
+starts in the wrong layer, so the default is the layer that covers everything.
+
 **Revised 2026-07-28.** Originally a third tool (`recall_knowledge`) beside a
 raw-only `search_history`, which forced the CALLER to classify the question before
 it had the answer — and classifying wrong returned "nothing found" for a question

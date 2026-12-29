@@ -102,7 +102,7 @@ def test_cleaning_never_stores_subagents_or_tool_results():
     assert opencode_source.parse_session(child, "garden") is None
 
 
-def test_sync_search_retrieve_and_confirmed_deletion(pg_test_db, mock_embed, tmp_path, monkeypatch):
+def test_sync_search_retrieve_and_keep_deleted_session(pg_test_db, mock_embed, tmp_path, monkeypatch):
     state, log = _wire_opencode(tmp_path, monkeypatch)
     data = json.loads(state.read_text())
     child = _session("ses_child", parentID="ses_parent")
@@ -136,15 +136,13 @@ def test_sync_search_retrieve_and_confirmed_deletion(pg_test_db, mock_embed, tmp
             assert child["messages"][0]["text"] not in json.dumps(rows, default=str)
     assert not any("ses_child/export" in json.loads(p) for p in log.read_text().splitlines())
     assert opencode_source.ingest()["unchanged"] == 2
-    data["hidden"] = ["ses_archive"]
-    state.write_text(json.dumps(data))
-    assert opencode_source.ingest()["sessions_removed"] == 0
     del data["sessions"]["ses_archive"]
     state.write_text(json.dumps(data))
-    assert opencode_source.ingest()["sessions_removed"] == 1
+    assert opencode_source.ingest()["sessions_removed"] == 0
     with clync.connect() as con:
-        assert con.execute("SELECT unit_id FROM units WHERE source='opencode'").fetchall() == [{"unit_id": uid}]
-        assert not con.execute("SELECT unit_id FROM chunks WHERE unit_id=%s", ("opencode:ses_archive",)).fetchall()
+        for table in ("units", "chunks"):
+            assert con.execute(f"SELECT unit_id FROM {table} WHERE unit_id=%s",
+                               ("opencode:ses_archive",)).fetchone()
         assert con.execute("SELECT unit_id FROM units WHERE unit_id=%s", ("unrelated-history",)).fetchone()
 
 

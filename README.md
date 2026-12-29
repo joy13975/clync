@@ -24,6 +24,9 @@ find the session behind a fix, or revisit your reasoning with supporting transcr
 > separate subagent transcripts are also excluded. Connecting an MCP client
 > does not add its history to clync.
 
+An imported coding session stays searchable after its harness expires, compresses or deletes
+the transcript. A chat deleted on claude.ai or ChatGPT is removed at the next sync.
+
 ## Live session search
 
 Find current **Claude Code, Codex (CLI/Desktop), OpenCode v2, Pi, and Grok Build** sessions
@@ -36,15 +39,17 @@ python3 clync.py sessions search "scheduler" --source claude_code,codex_cli --js
 python3 clync.py sessions read '<reference>' --around '<anchor>'
 ```
 
-Queries are lexical keywords, not semantic questions. Words are case-insensitive;
-ASCII words of length five or more tolerate one insertion, deletion, substitution,
-or adjacent transposition. Identifier separators/camel case and full-width ASCII
-are folded; Japanese keywords and JSON-escaped text are supported.
+Queries are lexical keywords, not semantic questions. A session matches on any of the words:
+its best passage is ranked by the words found there, rare ones counting most, and each hit
+names the words it matched. Words are case-insensitive; ASCII words of length five or more
+tolerate one insertion, deletion, substitution, or adjacent transposition. Identifier
+separators/camel case and full-width ASCII are folded; Japanese keywords and JSON-escaped
+text are supported.
 
 For Claude Code, Codex and Pi, the fast default verifies candidate records with literal query
-anchors and independently matches session titles. If it finds nothing, it broadens to
-fuzzy candidates. **It does not enumerate every fuzzy-only match when anchored hits already
-exist.** Use `--exhaustive` for that. OpenCode and Grok verify all potentially matching
+anchors and independently matches session titles. When a word is found nowhere, it broadens to
+that word's fuzzy candidates. **It does not enumerate every fuzzy-only match of a word that
+anchored hits already contain.** Use `--exhaustive` for that. OpenCode and Grok verify all potentially matching
 passages, including fuzzy-only matches. `--exact` disables typo tolerance for every source.
 Matching coverage is reported separately from source availability. Reads are bounded and
 content-hashed; search again after a stale-anchor error.
@@ -76,6 +81,7 @@ Pi reads native JSONL directly using candidate-first `rg` scans, without invokin
 The default root follows `PI_CODING_AGENT_DIR` (normally `~/.pi/agent`);
 `CLYNC_PI_ROOT` overrides its sessions directory. Both grouped and flat session roots work.
 Live reads follow tree edges, not append-order siblings, and report ambiguous branches.
+Codex rollouts that Codex has compressed (`.jsonl.zst`) are searchable in the archive only.
 Pi user-role messages are labelled `pi_user`: human authorship is not encoded in the
 source, so `--sender user` excludes them. Omit that filter to search them.
 
@@ -92,7 +98,7 @@ files fail explicitly instead of being silently indexed as complete.
 > CPU/GPU resources. There is no full embedding opt-out: `sync --no-index` skips
 > indexing for that run only; scheduled sync still indexes.
 
-Requires **macOS**, Chrome signed into both web accounts, `uv`, Python 3.11+,
+Requires **macOS**, Chrome signed into both web accounts, `uv`, Python 3.11–3.14,
 Homebrew, and Claude Code. From the cloned repository:
 
 ```sh
@@ -153,8 +159,8 @@ check that the service listens.
 Ask “Why did I choose Postgres?” or “Find the session where we fixed ChatGPT sync.”
 
 Use `search_sessions` / `read_session` for live coding-session finding.
-`search_history` returns archived insights and transcript matches; `get_conversation`
-retrieves an archived transcript.
+`search_history` returns archived transcript matches, `search_insights` the distilled
+positions, and `get_conversation` an archived transcript.
 
 ## Usage
 
@@ -292,7 +298,8 @@ is shared with the assistant that queries it.
 
 `uv run python clync.py unsetup` removes the scheduler and Claude Code integration,
 stops the database and the shared MCP servers, unregisters them from every harness,
-and retains its data.
+and retains its data. After an update that changes the database's launch settings,
+`clync setup` restarts it with the new ones.
 
 <details>
 <summary>Staying out of the way</summary>

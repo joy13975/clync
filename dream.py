@@ -2127,8 +2127,9 @@ def feed_back_queries(con) -> dict:
 def format_recall(result: dict, *, requested_topic: str | None = None,
                   include_evidence: bool = False) -> list[str]:
     """Render `recall`'s tiers as lines. SSOT for both surfaces (the `dream recall`
-    CLI and the `recall_knowledge` MCP tool) — they present identical content, and
-    two copies of this drift the moment either gains a field."""
+    CLI and the `search_insights` MCP tool): two copies of this drift the moment
+    either gains a field."""
+    import search
     t = result["topic"]
     # Name the topic explicitly: when it was DERIVED rather than requested, an
     # unnamed digest reads as authoritative on whatever was asked, so a wrong
@@ -2164,13 +2165,7 @@ def format_recall(result: dict, *, requested_topic: str | None = None,
     out.append("\nRAW TRANSCRIPTS (not distilled):")
     if not result["raw"]:
         out.append("  (none)")
-    for r in result["raw"]:
-        snippet = r["text"].replace("\n", " ")[:200]
-        # WHOSE words the snippet is. Without it a raw hit reads as the user's
-        # position when it can equally be what was said TO them.
-        who = f"  sender={r['sender']}" if r.get("sender") else ""
-        out.append(f"\n- [{r['source']}] {r['unit_name'] or '(untitled)'}  "
-                   f"[{r['unit_id']}]{who}  score={r['score']:.4f}\n  {snippet}")
+    out += ["\n" + search.format_hit(r, 200) for r in result["raw"]]
     return out
 
 

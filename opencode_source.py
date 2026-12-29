@@ -27,10 +27,6 @@ def config_path() -> Path:
     return Path(os.environ.get("CLYNC_OPENCODE_CONFIG", clync.DATA_HOME / "opencode.json"))
 
 
-class SessionNotFound(RuntimeError):
-    pass
-
-
 class Client:
     def __init__(self):
         command = (json.loads(config_path().read_text())["command"]
@@ -46,14 +42,6 @@ class Client:
                                     stderr=subprocess.PIPE, text=True, timeout=120)
             output.seek(0)
             if result.returncode:
-                try:
-                    error = json.load(output)
-                except json.JSONDecodeError:
-                    error = None
-                if (isinstance(error, dict) and error.get("_tag") == "SessionNotFoundError"
-                        and error.get("sessionID") in path.split("/")
-                        and "HTTP 404" in result.stderr):
-                    raise SessionNotFound(error["sessionID"])
                 raise RuntimeError(f"OpenCode request {path} failed: {result.stderr.strip()}")
             return json.load(output)
 
@@ -188,13 +176,13 @@ def ingest(full: bool = False) -> dict:
     with clync.connect() as con:
         stored = {r["unit_id"]: r["raw"] for r in con.execute(
             "SELECT unit_id,raw FROM units WHERE source=%s", (SOURCE,)).fetchall()}
-        live = set()
+        children = set()
         for sid, listed in inventory.items():
             uid = f"{SOURCE}:{sid}"
             if listed.get("parentID"):
                 stats["out_of_scope"] += 1
+                children.add(uid)
                 continue
-            live.add(uid)
             previous = stored.get(uid)
             if (not full and previous and not previous["dirty"] and sid not in active
                     and previous["sync_signature"] == _signature(listed)):
@@ -207,7 +195,6 @@ def ingest(full: bool = False) -> dict:
             session = parse_session(exported, projects.get(info["projectID"]) or None)
             if session is None:
                 stats["out_of_scope"] += 1
-                live.discard(uid)
                 continue
             after = client.get(f"/api/session/{sid}")["data"]
             _validate_info(after)
@@ -215,7 +202,7 @@ def ingest(full: bool = False) -> dict:
                 raise ValueError("OpenCode session identity changed")
             if after.get("parentID"):
                 stats["out_of_scope"] += 1
-                live.discard(uid)
+                children.add(uid)
                 continue
             active_after = client.get("/api/session/active")["data"]
             if not isinstance(active_after, dict):
@@ -232,20 +219,9 @@ def ingest(full: bool = False) -> dict:
             con.commit()
             stats["sessions_ingested"] += 1
             stats["dirty"] += int(dirty)
-        for uid, raw in stored.items():
-            if uid in live:
-                continue
-            try:
-                confirmed = client.get(f"/api/session/{raw['native_session_id']}")["data"]
-                _validate_info(confirmed)
-                if confirmed["id"] != raw["native_session_id"]:
-                    raise ValueError("OpenCode deletion lookup identity changed")
-                if not confirmed.get("parentID"):
-                    continue
-            except SessionNotFound:
-                pass
-            con.execute("DELETE FROM units WHERE unit_id=%s AND source=%s", (uid, SOURCE))
-            stats["sessions_removed"] += 1
+        stats["sessions_removed"] = con.execute(
+            "DELETE FROM units WHERE unit_id = ANY(%s) AND source=%s",
+            (sorted(children), SOURCE)).rowcount
         con.commit()
     print(f"[{SOURCE}] " + json.dumps(stats))
     return stats

@@ -85,6 +85,8 @@ if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", PG_DB):
     raise SystemExit(f"invalid $CLYNC_PG_DB {PG_DB!r} — must match [A-Za-z_][A-Za-z0-9_]*")
 PG_USER = os.environ.get("USER", "postgres")
 PG_LOCALE = "en_US.UTF-8"
+# 1/32 of RAM (4 GB of 128) holds the whole index on a large Mac and spares a small one.
+PG_RAM_SHARE = 32
 
 # Share of the machine's CPUs a sync may take. The embedder is the heavy consumer
 # and sizes itself to the whole machine unless told otherwise.
@@ -122,8 +124,8 @@ AUTH_COOKIE_NAMES = ("sessionKey", "cf_clearance")
 REQUEST_PACING_S = 0.4  # polite gap between requests so a large sync isn't rate-limited
 DEFAULT_TOPK = 10       # SSOT for the default result count (CLI, MCP tool, search.TOPK)
 # SSOT for the `source` facet values (CLI argparse choices + search validation).
-# The Dream layer (ADR 0004) is reachable via source='dream' or the combined
-# `search_history` surface, never by accident: that keeps every pre-existing query's
+# The Dream layer (ADR 0004) is reachable via source='dream' or `search_insights`,
+# never by accident: that keeps every pre-existing query's
 # meaning intact AND makes non-circularity the default — the dig cannot retrieve its
 # own output.
 RAW_SOURCES = ("claude_ai", "claude_code", "codex_cli", "chatgpt", "artiport", "opencode", "pi")
@@ -566,8 +568,10 @@ def cluster_running() -> bool:
 
 
 def postgres_command() -> list[str]:
+    shared_buffers_mb = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // PG_RAM_SHARE // 2**20
     return [_pg("postgres"), "-D", str(PG_DATA), "-p", str(PG_PORT),
-            "-c", "listen_addresses=localhost", "-c", f"unix_socket_directories={PG_DIR}"]
+            "-c", "listen_addresses=localhost", "-c", f"unix_socket_directories={PG_DIR}",
+            "-c", f"shared_buffers={shared_buffers_mb}MB"]
 
 
 def start_cluster() -> None:
@@ -1061,50 +1065,73 @@ def _upsert_local_session(con, s, source: str, kind: str, *, raw: dict | None = 
     _replace_unit_messages(con, s.session_id, rows)
 
 
+def _upsert_codex_rollout(con, s, source: str, kind: str) -> None:
+    """Write one rollout file into its session, keeping what the session's other files hold."""
+    import codex
+    unit = con.execute("SELECT title, created_at, updated_at FROM units WHERE unit_id=%s",
+                       (s.session_id,)).fetchone()
+    others = [codex.CodexMessage(**r) for r in con.execute(
+        "SELECT msg_id, idx, sender, role_detail, text, embed_text, created_at FROM messages "
+        "WHERE unit_id=%s AND NOT starts_with(msg_id, %s) ORDER BY idx",
+        (s.session_id, f"{s.rollout_id}-")).fetchall()]
+    # Part ids are UUIDv7, so rollout ids sort by time, after the bare session id.
+    earlier = [m for m in others if m.msg_id.rpartition("-")[0] < s.rollout_id]
+    later = others[len(earlier):]
+    if earlier:
+        s.title, s.created_at = unit["title"], unit["created_at"]
+    if later:
+        s.updated_at = unit["updated_at"]
+    s.messages = [*earlier, *s.messages, *later]
+    for idx, message in enumerate(s.messages):
+        message.idx = idx
+    _upsert_local_session(con, s, source, kind)
+
+
 _UNSET = object()   # default out_of_scope_marker: a value no parser ever returns
 
 
 def _ingest_local(source: str, kind: str, iter_files, parse_session, full: bool,
-                  out_of_scope_marker: object = _UNSET) -> dict:
+                  out_of_scope_marker: object = _UNSET, store=_upsert_local_session) -> dict:
     """Shared incremental ingest for a local file-based source. Incremental by
     file mtime/size (the `cc_sync_state` watermark, partitioned by `source`);
-    `full` re-parses every file. Also reconciles deletions WITHIN this source: a
-    file removed from disk loses its unit/messages and its watermark row (mirror
-    of the claude.ai upstream-deletion purge — never degrade silently to stale
-    data). An unavailable root raises (in `iter_files`, before any store
-    mutation) — a missing source is an error, never evidence of deletion. No
+    `full` re-parses every file. A session outlives its file: harnesses expire and
+    compress transcripts on their own, so a missing one is not a deletion (ADR 0003).
+    An unavailable root raises (in `iter_files`, before any store mutation). No
     network / cookies. Returns stats. Fails loud on a store error.
 
     `out_of_scope_marker` is the sentinel a parser returns for a file it examined
     but deliberately skipped by scope (e.g. codex.OUT_OF_SCOPE for a non-terminal
     originator). Those are watermarked (so they are not re-parsed every sync) but
-    counted on their OWN `out_of_scope` axis, NOT as ingested sessions — so a
+    counted on their OWN `out_of_scope` axis, NOT as ingested sessions, and a stored
+    session whose own file is now out of scope is removed — so a
     producer rename that pushes the whole corpus out of scope shows up as
     out_of_scope==files_parsed with sessions_ingested==0, never a silent healthy
     run. A source with no scope sentinel leaves the default (matches nothing)."""
     files = list(iter_files())  # raises on a missing root, before the store is touched
     con = connect()
-    # Only THIS source's watermarks — so a cross-source path never reads as
-    # "deleted" and gets its unit purged during reconciliation.
-    state = {r["file_path"]: (r["mtime"], r["size"]) for r in con.execute(
-        "SELECT file_path, mtime, size FROM cc_sync_state WHERE source=%s",
+    state = {r["file_path"]: r for r in con.execute(
+        "SELECT file_path, mtime, size, session_id FROM cc_sync_state WHERE source=%s",
         (source,)).fetchall()}
-    ingested = skipped = sessions = out_of_scope = 0
+    ingested = skipped = sessions = out_of_scope = removed = 0
     try:
         for path in files:
             st = path.stat()
             key = str(path)
-            if not full and state.get(key) == (st.st_mtime, st.st_size):
+            known = state.get(key)
+            if not full and known and (known["mtime"], known["size"]) == (st.st_mtime, st.st_size):
                 skipped += 1
                 continue
             parsed = parse_session(path)
             if parsed is out_of_scope_marker:      # examined, deliberately skipped by scope
                 out_of_scope += 1
                 session = None
+                if known and known["session_id"]:
+                    removed += con.execute("DELETE FROM units WHERE unit_id=%s AND source=%s",
+                                           (known["session_id"], source)).rowcount
             else:
                 session = parsed
             if session is not None:
-                _upsert_local_session(con, session, source, kind)
+                store(con, session, source, kind)
                 sessions += 1
             con.execute(
                 "INSERT INTO cc_sync_state (file_path, mtime, size, session_id, source, "
@@ -1116,18 +1143,8 @@ def _ingest_local(source: str, kind: str, iter_files, parse_session, full: bool,
                  session.session_id if session else None, source, _now()))
             con.commit()
             ingested += 1
-        # Reconcile deletions WITHIN this source: drop watermark rows for files no
-        # longer on disk, then every unit of this kind left without ANY backing
-        # file (FK cascades its messages; build_index drops its chunks via `gone`).
-        on_disk = {str(p) for p in files}
-        dead_paths = [fp for fp in state if fp not in on_disk]
-        if dead_paths:
-            con.execute("DELETE FROM cc_sync_state WHERE file_path = ANY(%s)",
-                        (dead_paths,))
-        removed = len(con.execute(
-            "DELETE FROM units u WHERE u.kind=%s AND NOT EXISTS "
-            "(SELECT 1 FROM cc_sync_state s WHERE s.session_id = u.unit_id "
-            " AND s.source=%s) RETURNING u.unit_id", (kind, source)).fetchall())
+        con.execute("DELETE FROM cc_sync_state WHERE file_path = ANY(%s)",
+                    (sorted(state.keys() - {str(p) for p in files}),))
         con.commit()
         total = con.execute(
             "SELECT COUNT(*) FROM units WHERE source=%s", (source,)).fetchone()["count"]
@@ -1153,7 +1170,7 @@ def ingest_codex(full: bool = False) -> dict:
     import codex
     return _ingest_local("codex_cli", "codex_session",
                          codex.iter_session_files, codex.parse_session, full,
-                         out_of_scope_marker=codex.OUT_OF_SCOPE)
+                         out_of_scope_marker=codex.OUT_OF_SCOPE, store=_upsert_codex_rollout)
 
 
 def ingest_pi(full: bool = False) -> dict:
@@ -1750,11 +1767,7 @@ def cmd_search(args) -> int:
     if not results:
         print("(no matches)")
     for r in results:
-        snippet = r["text"].replace("\n", " ")[:200]
-        at = "" if r["msg_idx"] is None else f"  msg_idx={r['msg_idx']}"
-        who = "" if r["sender"] is None else f"  sender={r['sender']}"
-        print(f"\n• [{r['source']}] {r['unit_name'] or '(untitled)'}  "
-              f"[{r['unit_id']}]{who}{at}  score={r['score']:.4f}\n  {snippet}")
+        print("\n" + search.format_hit(r, 200))
     return 0
 
 
